@@ -2,6 +2,12 @@
 
 All notable changes to novacode. Versions follow [semantic versioning](https://semver.org); before 1.0, a minor version can change default behaviour. Releases before 0.3.0 have generated notes on the [releases page](https://github.com/Novaturiente/novacode/releases).
 
+## [0.12.1] - 2026-12-01
+
+### Fixed
+
+- Copying from the chat on macOS now reaches the clipboard. Copy also runs `pbcopy`, since Terminal.app ignores the OSC 52 escape and iTerm2 honours it only when clipboard access is allowed.
+
 ## [0.12.0] - 2026-11-22
 
 ### Added
