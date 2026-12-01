@@ -255,15 +255,23 @@ pub fn open(url: &str) {
 }
 
 /// Copy to the clipboard: OSC 52 (works over SSH and in tmux with
-/// set-clipboard on), plus wl-copy when on Wayland.
+/// set-clipboard on), plus wl-copy when on Wayland and pbcopy on macOS
+/// (Terminal.app ignores OSC 52; iTerm2 only honours it when allowed).
 pub fn copy(text: &str) {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(text);
     let mut out = stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(mut child) = std::process::Command::new("wl-copy")
+    let helper = if cfg!(target_os = "macos") {
+        Some("pbcopy")
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Some("wl-copy")
+    } else {
+        None
+    };
+    if let Some(helper) = helper
+        && let Ok(mut child) = std::process::Command::new(helper)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -272,7 +280,7 @@ pub fn copy(text: &str) {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        // Reap in the background; wl-copy forks and exits quickly.
+        // stdin drops here (EOF); reap in the background, both exit quickly.
         std::thread::spawn(move || child.wait());
     }
 }
