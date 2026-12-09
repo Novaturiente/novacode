@@ -377,7 +377,7 @@ fn target<'a>(object: &Expression<'a>, prop: Option<&'a str>, scoping: &Scoping)
 }
 
 /// `s` lowercased with only ASCII letters and digits: `Read_File` → `readfile`.
-fn loose(s: &str) -> String {
+pub(crate) fn loose(s: &str) -> String {
     s.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
@@ -518,7 +518,7 @@ impl Checker<'_> {
     }
 }
 
-fn short(t: &ToolInfo) -> &str {
+pub(crate) fn short(t: &ToolInfo) -> &str {
     match &t.namespace {
         Some(ns) => &t.name[ns.len() + 2..],
         None => &t.name,
@@ -527,7 +527,7 @@ fn short(t: &ToolInfo) -> &str {
 
 fn unknown_msg(what: &str, kind: &str, near: &[String]) -> String {
     if near.is_empty() {
-        format!("`{what}` is not a {kind}; find tools with searchTools(\"…\")")
+        format!("`{what}` is not a {kind}; find tools with api(\"…\")")
     } else {
         format!("`{what}` is not a {kind} (nearest: {})", near.join(", "))
     }

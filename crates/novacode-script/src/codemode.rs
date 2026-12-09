@@ -2,6 +2,7 @@
 //! The script reaches the outside world only through [`Host::call`], which the
 //! core routes through the normal tool pipeline (permissions, hooks, guards).
 
+use crate::check::{loose, short};
 use futures_util::future::BoxFuture;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Promise, Value as JsValue, prelude::Async};
 use serde_json::{Map, Value, json};
@@ -117,7 +118,7 @@ const PRELUDE: &str = r#"
   globalThis.callTool = call;
   const list = parse(bridge.tools());
   const names = new Set(list.map((t) => t.name));
-  const unknown = (name) => { throw new Error(`unknown tool '${name}'. Use searchTools("…") to find tools.`); };
+  const unknown = (name) => { throw new Error(`unknown tool '${name}'. Use api("…") to find tools.`); };
   // `tools.Read_File` reaches `read_file`: the one key equal ignoring case and
   // non-alphanumerics (check.rs resolves the same way); ambiguous = no match.
   const loose = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -130,7 +131,7 @@ const PRELUDE: &str = r#"
       // Scripts see deferred tools directly; `tools.call({name, arguments})` is the same call.
       if (n === "call") return async (a) => { const r = resolve(a?.name); return r ? call(r, a.arguments ?? {}) : unknown(a?.name); };
       const r = resolve(n);
-      return r ? (a) => call(r, a) : (a) => Promise.reject(new Error(`unknown tool '${n}'. Use searchTools("…") to find tools.`)); },
+      return r ? (a) => call(r, a) : (a) => Promise.reject(new Error(`unknown tool '${n}'. Use api("…") to find tools.`)); },
     has(_, n) { return names.has(String(n)); },
     ownKeys() { return list.filter((t) => !t.namespace).map((t) => t.name); },
     getOwnPropertyDescriptor(_, n) { return names.has(String(n)) ? { enumerable: true, configurable: true } : undefined; },
@@ -145,6 +146,7 @@ const PRELUDE: &str = r#"
   globalThis.mcp = new Proxy(spaces, { get(o, s) { if (typeof s !== "string" || s === "then") return undefined; if (s in o) return o[s]; const r = pick(Object.keys(o), s); if (r === undefined) throw new Error(`unknown MCP server '${s}'. Servers: ${Object.keys(o).join(", ") || "none"}`); return o[r]; } });
   globalThis.ALL_TOOLS = list.map((t) => ({ name: t.namespace ? `mcp.${t.namespace}.${t.name.slice(t.namespace.length + 2)}` : t.name, description: t.description }));
   // Async like everything else a script awaits, so `.then`/`.catch` work too.
+  globalThis.api = async (...a) => bridge.api(stringify(a));
   globalThis.searchTools = async (q, opts) => parse(bridge.search(String(q ?? ""), Number((opts && opts.limit) || 10)));
   globalThis.describeTool = async (n) => { const r = bridge.describe(String(n)); return r === "" ? undefined : r; };
   globalThis.describeNamespace = async (s) => { const r = bridge.namespace(String(s)); return r === "" ? undefined : r; };
@@ -294,8 +296,19 @@ fn split_words(s: &str) -> Vec<String> {
 /// whose name holds every query word comes first (BM25 can rank a tool that only
 /// mentions them often above it). An empty query lists all.
 fn search(tools: &[ToolInfo], q: &str, limit: usize) -> Value {
+    Value::Array(
+        ranked(tools, q)
+            .into_iter()
+            .take(limit.clamp(1, 50))
+            .map(|t| json!({ "name": js_name(t), "description": t.description.lines().next().unwrap_or("") }))
+            .collect(),
+    )
+}
+
+/// The tools in [`search`]'s order, best first.
+fn ranked<'t>(tools: impl IntoIterator<Item = &'t ToolInfo>, q: &str) -> Vec<&'t ToolInfo> {
     let tools: Vec<&ToolInfo> = tools
-        .iter()
+        .into_iter()
         // `tool_search` lists other tools' names and `call` takes any: neither is an answer.
         .filter(|t| !matches!(t.name.as_str(), "tool_search" | "call"))
         .collect();
@@ -316,14 +329,215 @@ fn search(tools: &[ToolInfo], q: &str, limit: usize) -> Value {
         let name = split_words(&tools[i].name);
         !words.iter().all(|w| name.contains(w))
     });
-    Value::Array(
-        order
-            .into_iter()
-            .take(limit.clamp(1, 50))
-            .map(|i| tools[i])
-            .map(|t| json!({ "name": js_name(t), "description": t.description.lines().next().unwrap_or("") }))
-            .collect(),
+    order.into_iter().map(|i| tools[i]).collect()
+}
+
+/// Hits of an `api()` search unless it says `limit`.
+const API_SEARCH_LIMIT: usize = 6;
+/// Characters of a group's declarations past which `api()` shows only its tool names.
+const GROUP_BUDGET: usize = 6_000;
+/// Tools a bare short name (`get_me`) may mean are shown up to this many.
+const MAX_NAME_MATCHES: usize = 5;
+
+/// What `api()` lists: built-in tools as group `tools`, then each MCP server.
+fn groups(tools: &[ToolInfo]) -> Vec<(&str, Vec<&ToolInfo>)> {
+    let mut g: std::collections::BTreeMap<Option<&str>, Vec<&ToolInfo>> = Default::default();
+    for t in tools {
+        g.entry(t.namespace.as_deref()).or_default().push(t);
+    }
+    g.into_iter().map(|(ns, ts)| (ns.unwrap_or("tools"), ts)).collect()
+}
+
+/// A name as models write it: `mcp.gh.getMe`, `mcp__gh__get_me` and `GH/get-me`
+/// are all `ghgetme` (the prefix goes before loosening: `tool_search` stays whole).
+fn loose_name(s: &str) -> String {
+    let s = s.trim();
+    let rest = ["tools.", "mcp.", "mcp__"]
+        .iter()
+        .find(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
+        .map_or(s, |p| &s[p.len()..]);
+    loose(rest)
+}
+
+fn find_groups<'g, 't>(groups: &'g [(&'t str, Vec<&'t ToolInfo>)], n: &str) -> Vec<&'g (&'t str, Vec<&'t ToolInfo>)> {
+    let want = loose_name(n);
+    groups
+        .iter()
+        .filter(|(g, _)| !want.is_empty() && loose(g) == want)
+        .collect()
+}
+
+/// The exact name or JS name; else every tool equal to it loosely by full name
+/// (`github.get_me`); else tools whose short name is (`get_me`), up to a few.
+fn find_tools<'t>(tools: &'t [ToolInfo], n: &str) -> Vec<&'t ToolInfo> {
+    let exact: Vec<&ToolInfo> = tools.iter().filter(|t| t.name == n || js_name(t) == n).collect();
+    let want = loose_name(n);
+    if !exact.is_empty() || want.is_empty() {
+        return exact;
+    }
+    let full: Vec<&ToolInfo> = tools.iter().filter(|t| loose(&t.name) == want).collect();
+    if !full.is_empty() {
+        return full;
+    }
+    tools
+        .iter()
+        .filter(|t| loose(short(t)) == want)
+        .take(MAX_NAME_MATCHES)
+        .collect()
+}
+
+/// A tool asked for by name: its whole description, then its signature.
+fn full_declaration(t: &ToolInfo) -> String {
+    let d = declaration(t);
+    // `declaration` is a one-line doc comment, then the signature.
+    let sig = d.split_once('\n').map_or(d.as_str(), |(_, s)| s);
+    let mut lines: Vec<String> = t
+        .description
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("// {l}"))
+        .collect();
+    lines.push(sig.to_string());
+    lines.join("\n")
+}
+
+/// A group's declarations, or an index of its tool names when they pass the budget.
+fn group_view(name: &str, tools: &[&ToolInfo]) -> String {
+    let whole: Vec<String> = tools.iter().map(|t| declaration(t)).collect();
+    let whole = whole.join("\n");
+    if whole.chars().count() <= GROUP_BUDGET {
+        return format!("// {name}\n{whole}");
+    }
+    let builtin = tools.first().is_some_and(|t| t.namespace.is_none());
+    let names: Vec<&str> = tools.iter().map(|t| short(t)).collect();
+    let examples: Vec<String> = names
+        .iter()
+        .take(2)
+        .map(|n| {
+            if builtin {
+                format!("\"{n}\"")
+            } else {
+                format!("\"{name}.{n}\"")
+            }
+        })
+        .collect();
+    format!(
+        "// {name}: {} tools, called as {}. Signatures: api({}); search: api({{ query: \"what you want to do\", namespace: \"{name}\" }}).\n{}",
+        tools.len(),
+        if builtin {
+            "tools.<name>(args)".to_string()
+        } else {
+            format!("mcp.{name}.<name>(args)")
+        },
+        examples.join(", "),
+        names.join(", ")
     )
+}
+
+fn api_search(
+    tools: &[ToolInfo],
+    groups: &[(&str, Vec<&ToolInfo>)],
+    q: &str,
+    ns: Option<&str>,
+    limit: usize,
+) -> String {
+    let pool: Vec<&ToolInfo> = match ns {
+        None => tools.iter().collect(),
+        Some(ns) => {
+            let found = find_groups(groups, ns);
+            if found.is_empty() {
+                return format!("// no group named \"{ns}\"");
+            }
+            found.iter().flat_map(|(_, ts)| ts.iter().copied()).collect()
+        }
+    };
+    let place = ns.map(|ns| format!(" in {ns}")).unwrap_or_default();
+    let hits: Vec<String> = ranked(pool, q)
+        .into_iter()
+        .take(limit.clamp(1, 50))
+        .map(declaration)
+        .collect();
+    if hits.is_empty() {
+        return format!("// nothing matches \"{q}\"{place}");
+    }
+    format!("// best matches for \"{q}\"{place}\n{}", hits.join("\n"))
+}
+
+/// Codemode's `api(...)` (L7.5), one answer for every argument: none = the tool
+/// groups; a group = its signatures (an index when large); a tool = its whole
+/// documentation; `{query, namespace?, limit?}` = a search; `{namespace}` = the
+/// group; a string naming nothing = a search for it. Names match in any spelling.
+fn api(tools: &[ToolInfo], args: &[Value]) -> String {
+    let groups = groups(tools);
+    if args.is_empty() {
+        let mut out = vec![
+            "// Tool groups. api(\"<group>\") shows its signatures, api(\"<tool>\") one tool (any spelling), api({ query, namespace? }) searches."
+                .to_string(),
+        ];
+        for (name, ts) in &groups {
+            let builtin = ts.first().is_some_and(|t| t.namespace.is_none());
+            out.push(format!(
+                "- {name}: {} tool{}, called as {}",
+                ts.len(),
+                if ts.len() == 1 { "" } else { "s" },
+                if builtin {
+                    "tools.<name>(args)".to_string()
+                } else {
+                    format!("mcp.{name}.<name>(args)")
+                }
+            ));
+        }
+        return out.join("\n");
+    }
+    let args = args.iter().flat_map(|a| match a {
+        Value::Array(v) => v.iter().collect(),
+        v => vec![v],
+    });
+    let mut out = Vec::new();
+    for arg in args {
+        if let Value::Object(o) = arg {
+            let q = o.get("query").and_then(Value::as_str).map_or("", str::trim);
+            let ns = o.get("namespace").and_then(Value::as_str);
+            let limit = o
+                .get("limit")
+                .and_then(Value::as_f64)
+                .filter(|n| *n >= 1.0)
+                .map_or(API_SEARCH_LIMIT, |n| n as usize);
+            out.push(match ns {
+                _ if !q.is_empty() => api_search(tools, &groups, q, ns, limit),
+                Some(ns) => {
+                    let found = find_groups(&groups, ns);
+                    if found.is_empty() {
+                        format!("// no group named \"{ns}\"")
+                    } else {
+                        found
+                            .iter()
+                            .map(|(n, ts)| group_view(n, ts))
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    }
+                }
+                None => "// api() takes group and tool names, { query, namespace?, limit? } and { namespace }".into(),
+            });
+            continue;
+        }
+        let n = arg.as_str().map_or_else(|| arg.to_string(), String::from);
+        let found = find_groups(&groups, &n);
+        if !found.is_empty() {
+            out.extend(found.iter().map(|(g, ts)| group_view(g, ts)));
+            continue;
+        }
+        let named = find_tools(tools, &n);
+        if named.is_empty() {
+            out.push(format!(
+                "// no group or tool named \"{n}\"; searching instead\n{}",
+                api_search(tools, &groups, &n, None, API_SEARCH_LIMIT)
+            ));
+        } else {
+            out.push(named.into_iter().map(full_declaration).collect::<Vec<_>>().join("\n\n"));
+        }
+    }
+    out.join("\n\n")
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -560,6 +774,14 @@ fn bridge<'js>(ctx: &rquickjs::Ctx<'js>, shared: &Arc<Shared>) -> rquickjs::Resu
     )?;
     let s = shared.clone();
     b.set(
+        "api",
+        Function::new(ctx.clone(), move |raw: String| {
+            let args: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+            api(&s.tools, &args)
+        })?,
+    )?;
+    let s = shared.clone();
+    b.set(
         "describe",
         Function::new(ctx.clone(), move |n: String| {
             let n = n.trim_start_matches("tools.").trim_start_matches("mcp.");
@@ -714,6 +936,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn api_answers_groups_tools_and_searches() {
+        let t = |name: &str, ns: Option<&str>, description: &str| ToolInfo {
+            name: name.into(),
+            description: description.into(),
+            schema: json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}),
+            namespace: ns.map(String::from),
+            output_schema: None,
+        };
+        let tools = vec![
+            t("read", None, "Read a file.\nPages hold 2000 lines."),
+            t("github__get_me", Some("github"), "Get the signed-in user."),
+            t("github__list_issues", Some("github"), "List issues of a repository."),
+        ];
+        let a = |args: Value| api(&tools, args.as_array().unwrap());
+        // No arguments: the groups.
+        let groups = a(json!([]));
+        assert!(
+            groups.contains("\n- tools: 1 tool, called as tools.<name>(args)"),
+            "{groups}"
+        );
+        assert!(
+            groups.contains("\n- github: 2 tools, called as mcp.github.<name>(args)"),
+            "{groups}"
+        );
+        // A group in any spelling: its signatures.
+        let gh = a(json!(["GitHub"]));
+        assert_eq!(gh, a(json!(["mcp__github"])));
+        assert_eq!(gh, a(json!([{"namespace": "mcp.github"}])));
+        assert!(gh.contains("mcp.github.get_me(args: { q: string })"), "{gh}");
+        assert!(gh.contains("mcp.github.list_issues("), "{gh}");
+        assert!(!gh.contains("tools.read"), "{gh}");
+        // A tool in any spelling: its whole description and signature.
+        for n in [
+            "mcp__github__get_me",
+            "github.get_me",
+            "mcp.github.getMe",
+            "GitHub/get-me",
+            "get_me",
+        ] {
+            let one = a(json!([n]));
+            assert!(one.contains("mcp.github.get_me(args: { q: string })"), "{n}: {one}");
+            assert!(!one.contains("list_issues"), "{n}: {one}");
+        }
+        assert!(a(json!(["tools.read"])).contains("// Pages hold 2000 lines.\ntools.read("));
+        // Several at once, flattened.
+        let both = a(json!([["read", "get_me"]]));
+        assert!(
+            both.contains("tools.read(") && both.contains("mcp.github.get_me("),
+            "{both}"
+        );
+        // Searches, also within a group.
+        let s = a(json!([{"query": "issues of a repository"}]));
+        assert!(s.starts_with("// best matches for \"issues of a repository\"\n"), "{s}");
+        assert!(s.contains("mcp.github.list_issues("), "{s}");
+        let s = a(json!([{"query": "file user", "namespace": "github"}]));
+        assert!(s.contains("mcp.github.get_me(") && !s.contains("tools.read"), "{s}");
+        assert_eq!(
+            a(json!([{"query": "x", "namespace": "nope"}])),
+            "// no group named \"nope\""
+        );
+        // A string naming nothing is a search.
+        let s = a(json!(["signed-in user"]));
+        assert!(
+            s.starts_with("// no group or tool named \"signed-in user\"; searching instead"),
+            "{s}"
+        );
+        assert!(s.contains("mcp.github.get_me("), "{s}");
+        assert!(a(json!([{"tool": "x"}])).starts_with("// api() takes"));
+        // A large group: an index of its tool names.
+        let big: Vec<ToolInfo> = (0..300)
+            .map(|i| {
+                t(
+                    &format!("big__tool_{i}"),
+                    Some("big"),
+                    "Does a thing with a long description of it.",
+                )
+            })
+            .collect();
+        let index = api(&big, &[json!("big")]);
+        assert!(
+            index.starts_with("// big: 300 tools, called as mcp.big.<name>(args). Signatures: api(\"big.tool_0\", \"big.tool_1\"); search: api({ query: \"what you want to do\", namespace: \"big\" }).\ntool_0, tool_1, "),
+            "{index}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_runs_in_scripts() {
+        let o = go("return await api('ctx7', 'READ');").await;
+        assert!(o.error.is_none(), "{:?}", o.error);
+        let r = o.result.unwrap();
+        let r = r.as_str().unwrap();
+        assert!(r.contains("mcp.ctx7.search(") && r.contains("tools.read("), "{r}");
+        // The old globals still answer.
+        let o = go("return (await searchTools('search'))[0].name;").await;
+        assert_eq!(o.result, Some(json!("mcp.ctx7.search")));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_names_match_loosely_when_only_one_fits() {
         let t = |n: &str, ns: Option<&str>| ToolInfo {
@@ -758,7 +1078,7 @@ mod tests {
         let o = run_("const n = 'WebSearch';\ntry { await tools[n]({}) } catch (e) { return e.message }").await;
         assert_eq!(
             o.result,
-            Some(json!("unknown tool 'WebSearch'. Use searchTools(\"…\") to find tools."))
+            Some(json!("unknown tool 'WebSearch'. Use api(\"…\") to find tools."))
         );
     }
 
@@ -1053,7 +1373,7 @@ mod tests {
             "line 2: `mcp.ctx8` is not a MCP server (nearest: mcp.ctx7)",
             "line 3: `mcp.ctx7.serch` is not a tool (nearest: mcp.ctx7.search)",
             "line 4: `callTool(\"bassh\")` is not a tool (nearest: tools.bash)",
-            "line 5: `tools.zzzzzzzz` is not a tool; find tools with searchTools(\"…\"); this agent has: tools.",
+            "line 5: `tools.zzzzzzzz` is not a tool; find tools with api(\"…\"); this agent has: tools.",
         ] {
             assert!(e.contains(want), "{want}\n{e}");
         }
