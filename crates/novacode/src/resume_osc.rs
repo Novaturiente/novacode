@@ -208,6 +208,7 @@ fn has_control(t: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const S: Sender = Sender {
         token: "tok",
         pid: 42,
