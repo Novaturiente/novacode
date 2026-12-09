@@ -1371,7 +1371,11 @@ mod tests {
         write(&[child.as_str(), "more"]);
         assert_eq!(recent_prompts(&paths, cwd, None, 10), ["a", "b", "c", "d"]);
         // The resume picker hides it too.
-        let subs: Vec<bool> = list(&paths, cwd).iter().filter_map(|p| summary(p)).map(|s| s.subagent).collect();
+        let subs: Vec<bool> = list(&paths, cwd)
+            .iter()
+            .filter_map(|p| summary(p))
+            .map(|s| s.subagent)
+            .collect();
         assert_eq!(subs, [true, false, false]);
         // More than 20 newer subagent sessions don't crowd out the user's.
         for _ in 0..21 {
