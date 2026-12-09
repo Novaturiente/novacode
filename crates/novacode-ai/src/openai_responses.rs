@@ -13,7 +13,8 @@ use futures_util::future::BoxFuture;
 use novacode_types::{Block, BlockKind, ErrorKind, Message, StopReason, StreamEvent, ThinkingLevel, Usage};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +48,11 @@ pub struct OpenAiResponses {
     trace: Option<Trace>,
     /// Swap the `web_search` function tool for OpenAI's hosted search (L2.23).
     native_search: bool,
+    drops: Drops,
 }
+
+/// L2.6: session id → replayed reasoning items OpenAI last reported withheld.
+type Drops = Arc<Mutex<HashMap<String, usize>>>;
 
 impl OpenAiResponses {
     pub fn with_native_search(mut self, on: bool) -> Self {
@@ -65,6 +70,7 @@ impl OpenAiResponses {
             provider: provider.into(),
             trace,
             native_search: false,
+            drops: Drops::default(),
         }
     }
 
@@ -170,7 +176,13 @@ impl Adapter for OpenAiResponses {
             .thinking
             .filter(|l| *l != ThinkingLevel::Off)
             .map(|l| effort_name(l).into());
-        http::drive(b, rx, request, body, self.trace.clone(), cancel, State::default)
+        let (session, drops) = (req.session.clone(), self.drops.clone());
+        let new_state = move || State {
+            session: session.clone(),
+            drops: drops.clone(),
+            ..Default::default()
+        };
+        http::drive(b, rx, request, body, self.trace.clone(), cancel, new_state)
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
@@ -360,6 +372,50 @@ struct State {
     /// Hosted `web_search_call` items in flight.
     searches: std::collections::BTreeSet<u64>,
     tools: usize,
+    session: Option<String>,
+    drops: Drops,
+}
+
+impl State {
+    /// L2.6: a notice for replayed reasoning OpenAI withheld from the model (`prefix_mismatch`
+    /// after an edit, another organization, user or model). Every later request that replays
+    /// an item reports it again, so only a count above the session's last one is news.
+    /// `turn_boundary` is normal for models that keep only the current turn's reasoning.
+    fn dropped_notice(&self, transformations: &Value) -> Option<String> {
+        let mut n = 0;
+        let mut reasons: Vec<&str> = Vec::new();
+        for t in transformations.as_array().into_iter().flatten() {
+            if t["type"] == "reasoning" && t["action"] == "removed" && t["reason"] != "turn_boundary" {
+                n += 1;
+                if let Some(r) = t["reason"].as_str()
+                    && !reasons.contains(&r)
+                {
+                    reasons.push(r);
+                }
+            }
+        }
+        let prev = self.session.as_ref().and_then(|s| {
+            let mut map = self.drops.lock().unwrap();
+            if n == 0 {
+                return map.remove(s);
+            }
+            // shortcut: clear past 1000 sessions instead of dropping the oldest; a cleared one shows its drops once more.
+            if map.len() >= 1000 && !map.contains_key(s) {
+                map.clear();
+            }
+            map.insert(s.clone(), n)
+        });
+        if n <= prev.unwrap_or(0) {
+            return None;
+        }
+        let noun = if n == 1 { "item" } else { "items" };
+        let why = if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", reasons.join(", "))
+        };
+        Some(format!("OpenAI dropped {n} reasoning {noun}{why}"))
+    }
 }
 
 fn usage(u: &Value) -> Usage {
@@ -473,6 +529,9 @@ impl Wire for State {
             }
             "response.completed" | "response.incomplete" => {
                 let r = &v["response"];
+                if let Some(text) = self.dropped_notice(&r["input_transformations"]) {
+                    b.notice(text).await;
+                }
                 b.usage(usage(&r["usage"])).await;
                 for k in std::mem::take(&mut self.open).into_keys() {
                     b.end(k as usize).await;
@@ -700,6 +759,67 @@ mod tests {
         let call = m.tool_calls().next().unwrap();
         assert_eq!((call.id.as_str(), &call.arguments), ("call_9", &json!({"path":"x"})));
         assert_eq!(call.replay.as_ref().unwrap().data["item_id"], "fc_1");
+    }
+
+    /// Recorded `response.completed` with the reasoning OpenAI withheld (L2.6).
+    fn completed_with(transformations: &str) -> String {
+        format!(
+            r#"{{"type":"response.completed","response":{{"id":"resp_2","input_transformations":{transformations},"usage":{{"input_tokens":10,"output_tokens":1}}}}}}"#
+        )
+    }
+
+    /// Notices of one request in `session`, with drop counts shared through `drops`.
+    async fn notices(drops: &Drops, session: Option<&str>, transformations: &str) -> Vec<String> {
+        let (mut b, mut rx) = http::channel("codex", "gpt-6.2");
+        let mut st = State {
+            session: session.map(String::from),
+            drops: drops.clone(),
+            ..Default::default()
+        };
+        let ev = SseEvent {
+            event: String::new(),
+            data: completed_with(transformations),
+        };
+        let stop = st.on_event(&ev, &mut b).await.unwrap().unwrap();
+        b.finish(stop).await;
+        let mut out = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Notice { text } = ev {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn dropped_reasoning_notice_only_when_the_count_rises() {
+        let drops = Drops::default();
+        let one = r#"[{"type":"reasoning","id":"rs_a","action":"removed","reason":"prefix_mismatch"},
+            {"type":"reasoning","id":"rs_old","action":"removed","reason":"turn_boundary"},
+            {"type":"message","id":"msg_1","action":"removed","reason":"prefix_mismatch"},
+            null]"#;
+        let two = r#"[{"type":"reasoning","id":"rs_a","action":"removed","reason":"prefix_mismatch"},
+            {"type":"reasoning","id":"rs_b","action":"removed","reason":"organization_mismatch"}]"#;
+        assert_eq!(
+            notices(&drops, Some("s"), one).await,
+            ["OpenAI dropped 1 reasoning item: prefix_mismatch"]
+        );
+        // The same item reported again on the next request: not news.
+        assert!(notices(&drops, Some("s"), one).await.is_empty());
+        assert_eq!(
+            notices(&drops, Some("s"), two).await,
+            ["OpenAI dropped 2 reasoning items: prefix_mismatch, organization_mismatch"]
+        );
+        // Another session counts on its own; no field or no session id: plain rules.
+        assert_eq!(notices(&drops, Some("t"), one).await.len(), 1);
+        assert!(notices(&drops, Some("s"), "null").await.is_empty());
+        assert_eq!(
+            notices(&drops, Some("s"), one).await.len(),
+            1,
+            "a reset count rises again"
+        );
+        assert_eq!(notices(&drops, None, one).await.len(), 1);
+        assert_eq!(notices(&drops, None, one).await.len(), 1);
     }
 
     #[test]

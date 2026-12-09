@@ -154,6 +154,11 @@ impl Builder {
         let _ = self.tx.send(ev).await; // receiver gone = caller stopped listening
     }
 
+    /// Tell the user something about this call; shown, never stored.
+    pub async fn notice(&self, text: String) {
+        self.send(StreamEvent::Notice { text }).await;
+    }
+
     pub async fn start(&mut self, index: usize, kind: BlockKind, id: &str, name: &str) {
         self.started = true;
         let p = Partial {

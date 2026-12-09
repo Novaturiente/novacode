@@ -166,6 +166,8 @@ Each row shows the model, its context size, whether it supports thinking and ima
 
 Levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. The default is `medium` (setting `thinking`). Change it with `/thinking`, `/thinking <level>`, Shift+Tab, or the `:level` suffix. If a model doesn't support your level, novacode uses the nearest one it supports. Models without reasoning always run with `off`.
 
+On `openai` and `codex`, earlier reasoning is sent back with each request. OpenAI may refuse to use some of it, for example after you edited an earlier message (`prefix_mismatch`) or when it came from another account or model. novacode then shows a notice such as `OpenAI dropped 2 reasoning items: prefix_mismatch`. OpenAI repeats this on every later request, so the notice appears only when the number goes up within a session.
+
 ## Local models
 
 Ollama and LM Studio are built in and need no key. If you set `OLLAMA_API_KEY` or `LMSTUDIO_API_KEY`, it is used:
