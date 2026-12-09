@@ -2745,6 +2745,39 @@ fn read_secret_or_line(prompt: &str, secret: bool) -> anyhow::Result<String> {
 }
 
 /// `--bg` (the child) and `--rpc`: a session with no window of its own.
+/// SIGTERM (a parent's `stop`) or SIGHUP (the terminal closed): the caller ends the session
+/// cleanly, so it is saved and its processes and subagents are stopped (L8).
+async fn stop_signal() {
+    #[cfg(unix)]
+    let hup = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let hup = std::future::pending::<()>();
+    let term = async {
+        #[cfg(unix)]
+        let s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        // The console window closing is Windows' nearest to SIGTERM.
+        #[cfg(windows)]
+        let s = tokio::signal::windows::ctrl_close();
+        match s {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = term => {}
+        _ = hup => {}
+    }
+}
+
 async fn serve_headless(ctx: &Ctx, store: Store, model: String) -> anyhow::Result<ExitCode> {
     let undo = Arc::default();
     let (live, task) = start_session(
@@ -2779,41 +2812,14 @@ async fn serve_headless(ctx: &Ctx, store: Store, model: String) -> anyhow::Resul
     }
     let on_signal = host.hub.clone();
     tokio::spawn(async move {
-        // SIGTERM too (a parent's `stop`), and SIGHUP (the terminal closed): end cleanly so the
-        // session is saved and the processes are stopped below.
         let int = async {
             if tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
             }
         };
-        #[cfg(unix)]
-        let hup = async {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-                Ok(mut s) => {
-                    s.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        };
-        #[cfg(not(unix))]
-        let hup = std::future::pending::<()>();
-        let term = async {
-            #[cfg(unix)]
-            let s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
-            // The console window closing is Windows' nearest to SIGTERM.
-            #[cfg(windows)]
-            let s = tokio::signal::windows::ctrl_close();
-            match s {
-                Ok(mut s) => {
-                    s.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
             _ = int => {}
-            _ = term => {}
-            _ = hup => {}
+            _ = stop_signal() => {}
         }
         on_signal.stop();
     });
@@ -3143,7 +3149,15 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
                 screen.insert(Screen(novacode_tui::term::enter()?))
             }
         };
-        let res = novacode_tui::run_in(&mut t.0, init, erx, ui_rx, ctx_tx).await;
+        // A signal ends the window like /quit, so processes and subagents are stopped below.
+        let mut signalled = false;
+        let res = tokio::select! {
+            r = novacode_tui::run_in(&mut t.0, init, erx, ui_rx, ctx_tx) => r,
+            _ = stop_signal() => {
+                signalled = true;
+                Ok(Exit::Quit)
+            }
+        };
         if matches!(res, Ok(Exit::Quit | Exit::Restart) | Err(_)) {
             screen = None;
         }
@@ -3267,6 +3281,8 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
         }
         drop(agent);
         let next = match res {
+            // The terminal may be gone: no worktree question, no resume hint (stderr writes would panic).
+            Exit::Quit if signalled => return Ok(ExitCode::SUCCESS),
             Exit::Quit => {
                 // The agent keeps the process cwd on the session's folder (worktree moves included).
                 let mut dir = std::env::current_dir().unwrap_or_else(|_| ctx.cwd.clone());
