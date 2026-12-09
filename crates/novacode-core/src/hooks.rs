@@ -347,10 +347,19 @@ async fn run(
         .spawn()
         .map_err(|e| tracing::warn!(cmd, "hook did not start: {e}"))
         .ok()?;
+    novacode_tools::process::adopt(&child);
+    let mut group = Group(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.to_string().as_bytes()).await;
     }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let r = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    if r.is_ok() {
+        // Exited: its pid may be reused, and a background child it left on purpose stays.
+        if let Some(p) = group.0.take() {
+            novacode_tools::process::release(p);
+        }
+    }
+    match r {
         Ok(Ok(o)) => Some((
             o.status.code(),
             String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -363,6 +372,19 @@ async fn run(
         Err(_) => {
             tracing::warn!(cmd, "hook timed out after {}ms (fail-open)", timeout.as_millis());
             None
+        }
+    }
+}
+
+/// A running hook's process group, killed on drop (timeout, or the caller dropping the future
+/// on cancel): `kill_on_drop` reaches only the shell, not the children it started.
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            novacode_tools::process::kill_group_now(p);
+            novacode_tools::process::release(p);
         }
     }
 }
@@ -615,6 +637,42 @@ impl Handler for BashSleep {
 
 #[cfg(test)]
 mod tests {
+    /// The grandchild's pid, once the hook wrote it; then whether it still runs (zombies count as gone).
+    #[cfg(unix)]
+    async fn grandchild_alive(pidfile: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(pidfile).unwrap().trim().to_string();
+        for _ in 0..40 {
+            let o = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_cancel_kill_the_hooks_grandchildren() {
+        use std::time::Duration;
+        let d = tempfile::tempdir().unwrap();
+        let cmd = |f: &str| format!("sleep 30 >/dev/null 2>&1 & echo $! > {f}; wait");
+        let input = serde_json::json!({});
+        // Timeout.
+        let r = super::run(&cmd("t.pid"), "e", d.path(), "s", &input, Duration::from_millis(300)).await;
+        assert!(r.is_none());
+        assert!(!grandchild_alive(&d.path().join("t.pid")).await, "survived the timeout");
+        // Cancel: the caller drops the future.
+        let c = cmd("c.pid");
+        let run = super::run(&c, "e", d.path(), "s", &input, Duration::from_secs(60));
+        assert!(tokio::time::timeout(Duration::from_millis(300), run).await.is_err());
+        assert!(!grandchild_alive(&d.path().join("c.pid")).await, "survived the cancel");
+    }
+
     #[test]
     fn long_sleeps() {
         use super::sleep_secs;
