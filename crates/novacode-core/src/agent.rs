@@ -2000,6 +2000,7 @@ impl Agent {
         let mut attempt = 0;
         let mut learned = 0;
         let mut compacted = false;
+        let mut images_dropped = false;
         loop {
             let route = format!("{}/{}", self.cfg.provider, self.cfg.model);
             let messages = self.store.projection();
@@ -2091,6 +2092,24 @@ impl Agent {
                 });
                 continue;
             }
+            // An image the provider can't take (L2.15): replace it with a note, resend once.
+            if *kind == ErrorKind::InvalidRequest
+                && !images_dropped
+                && m.error_message.as_deref().is_some_and(image_rejected)
+            {
+                images_dropped = true;
+                let text = m.error_message.clone().unwrap_or_default();
+                if self.drop_images() {
+                    self.hide_failed(m);
+                    self.emit(AgentEvent::Retry {
+                        attempt: 1,
+                        delay_ms: 0,
+                        error: ErrorKind::InvalidRequest,
+                        message: format!("image rejected, retrying without it: {text}"),
+                    });
+                    continue;
+                }
+            }
             // Too long for the model: compact, then retry once (L4.6).
             if *kind == ErrorKind::Overflow && !compacted && !cancel.is_cancelled() {
                 compacted = true;
@@ -2120,7 +2139,26 @@ impl Agent {
                 _ => None,
             };
             let Some(delay) = loop_delay(self.retry_base, attempt, server) else {
-                return m;
+                // The network, not the server (L4.6): no limit, wait until the host answers.
+                let ErrorKind::Network { host: Some(host) } = kind else {
+                    return m;
+                };
+                let (kind, host) = (kind.clone(), host.clone());
+                self.hide_failed(m);
+                self.emit(AgentEvent::Stream(StreamEvent::Notice {
+                    text: format!("network down: waiting for {host} (Esc to stop)"),
+                }));
+                if !wait_for_host(&host, cancel).await {
+                    return failed(&self.cfg, ErrorKind::Aborted, "aborted while waiting for the network");
+                }
+                attempt = 0;
+                self.emit(AgentEvent::Retry {
+                    attempt: 1,
+                    delay_ms: 0,
+                    error: kind,
+                    message: format!("{host} answers again, retrying"),
+                });
+                continue;
             };
             let (kind, text) = (kind.clone(), m.error_message.clone().unwrap_or_default());
             self.hide_failed(m);
@@ -2136,6 +2174,47 @@ impl Agent {
                 _ = cancel.cancelled() => return failed(&self.cfg, ErrorKind::Aborted, "aborted during retry wait"),
             }
         }
+    }
+
+    /// Replace every image the model sees with a note (L2.15), as context edits so
+    /// later requests don't send it again. `false` = there was none.
+    fn drop_images(&mut self) -> bool {
+        let branch = self.store.branch();
+        let mut edits = std::collections::HashMap::new();
+        for e in &branch {
+            if let EntryKind::ContextEdit { target, replace } = &e.kind {
+                edits.insert(target.clone(), replace.clone());
+            }
+        }
+        let mut fixed = Vec::new();
+        for e in &branch {
+            let EntryKind::Message { message } = &e.kind else {
+                continue;
+            };
+            let mut msg = match edits.get(&e.id) {
+                Some(None) => continue,
+                Some(Some(r)) => r.clone(),
+                None => message.clone(),
+            };
+            let (Message::User { content } | Message::ToolResult { content, .. }) = &mut msg else {
+                continue;
+            };
+            if !content.iter().any(|b| matches!(b, Block::Image { .. })) {
+                continue;
+            }
+            for b in content.iter_mut().filter(|b| matches!(b, Block::Image { .. })) {
+                *b = Block::text(IMAGE_REMOVED);
+            }
+            fixed.push((e.id.clone(), msg));
+        }
+        let any = !fixed.is_empty();
+        for (target, msg) in fixed {
+            self.add(EntryKind::ContextEdit {
+                target,
+                replace: Some(msg),
+            });
+        }
+        any
     }
 
     /// Keep a failed attempt on record, hidden from the model. It is asked for again,
@@ -2480,6 +2559,46 @@ fn loop_delay(base: Duration, attempt: u32, server: Option<Duration>) -> Option<
     Some(base.mul_f64(2f64.powi(attempt as i32) * jitter))
 }
 
+const IMAGE_REMOVED: &str = "[image removed: the provider rejected it]";
+
+/// The provider refused an image in the request (L2.15). Kept narrow: "image" plus
+/// wording Anthropic ("Could not process image", "image exceeds 5 MB maximum") or
+/// OpenAI ("Invalid image", "image_parse_error", "unsupported image") use.
+fn image_rejected(msg: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    l.contains("image")
+        && [
+            "could not process",
+            "invalid image",
+            "image_parse_error",
+            "exceeds",
+            "unsupported image",
+            "does not match the provided media type",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+}
+
+/// Probe interval while the network is down (L4.6): 5 s, doubling up to 30 s.
+const NET_PROBE_FIRST: Duration = Duration::from_secs(5);
+const NET_PROBE_MAX: Duration = Duration::from_secs(30);
+
+/// Wait, with no time limit, until `host` takes a TCP connection; `false` = cancelled.
+async fn wait_for_host(host: &str, cancel: &CancellationToken) -> bool {
+    let mut every = NET_PROBE_FIRST;
+    loop {
+        tokio::select! {
+            up = novacode_ai::http::reachable(host, every) => if up { return true },
+            _ = cancel.cancelled() => return false,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = cancel.cancelled() => return false,
+        }
+        every = (every * 2).min(NET_PROBE_MAX);
+    }
+}
+
 fn failed(cfg: &Config, kind: ErrorKind, msg: &str) -> AssistantMessage {
     let stop = if kind == ErrorKind::Aborted {
         StopReason::Aborted
@@ -2509,6 +2628,8 @@ fn log_err<T>(r: Result<T, crate::session::StoreError>) {
 pub struct SessionHandle {
     shared: Arc<Shared>,
     events: broadcast::Sender<AgentEvent>,
+    /// A user message ends a bash call's wait, like Ctrl+Alt+B (L3.6).
+    processes: Option<Arc<novacode_tools::process::ProcessManager>>,
     pub session_id: String,
 }
 
@@ -2552,6 +2673,10 @@ impl SessionHandle {
             let mut q = self.shared.queues.lock().unwrap();
             let q = if steer { &mut q.steering } else { &mut q.follow_up };
             q.push_back(Queued { content, wire });
+        }
+        // The command keeps running in the background and the model reads the message.
+        if let Some(pm) = &self.processes {
+            pm.detach_all();
         }
         self.shared.notify.notify_one();
     }
@@ -2819,6 +2944,7 @@ pub fn spawn(agent: Agent) -> (SessionHandle, tokio::task::JoinHandle<Agent>) {
     let handle = SessionHandle {
         shared: agent.shared.clone(),
         events: agent.events.clone(),
+        processes: agent.processes.clone(),
         session_id: agent.store.id().into(),
     };
     if agent.cfg.metrics {
@@ -3108,6 +3234,25 @@ mod output_room_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_rejections_are_matched_narrowly() {
+        for yes in [
+            "messages.0.content.1.image.source.base64: Could not process image",
+            "messages.0.content.1.image.source.base64: image exceeds 5 MB maximum",
+            "Invalid image data",
+            "You uploaded an unsupported image. Please make sure your image is valid.",
+        ] {
+            assert!(image_rejected(yes), "{yes}");
+        }
+        for no in [
+            "tools.0.input_schema: invalid",
+            "prompt is too long",
+            "image_url is not supported by this model",
+        ] {
+            assert!(!image_rejected(no), "{no}");
+        }
+    }
 
     #[test]
     fn the_cache_expires_after_its_retention() {

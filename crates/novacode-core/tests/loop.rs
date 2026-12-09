@@ -8,7 +8,7 @@ use novacode_base::paths::Paths;
 use novacode_core::agent::{self, Agent, Config};
 use novacode_core::session::Store;
 use novacode_tools::LocalEnv;
-use novacode_types::{AgentEvent, Block, ErrorKind, Message, StopReason, ToolCall, Usage};
+use novacode_types::{AgentEvent, Block, ErrorKind, Message, StopReason, StreamEvent, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -552,6 +552,45 @@ async fn read_only_mode_refuses_writes_through_process() {
     let reqs = faux.requests.lock().unwrap();
     let r: Vec<String> = reqs[1].messages.iter().rev().take(2).rev().map(result_text).collect();
     assert!(r.iter().all(|t| t.contains("read-only shell commands")), "{r:?}");
+}
+
+/// L3.6: a message sent while bash waits on a command ends the wait like Ctrl+Alt+B;
+/// the command keeps running and the model sees the message next.
+#[tokio::test]
+async fn a_message_moves_a_waiting_command_to_the_background() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let faux = Faux::new([
+        tools_reply(vec![call("s1", "bash", json!({"command": "sleep 30"}))]),
+        FauxReply::text("seen"),
+    ]);
+    let pm = novacode_tools::process::ProcessManager::new(&home.path().join("processes"), "s");
+    let agent = Agent::new(
+        Arc::new(faux.clone()),
+        novacode_tools::builtins(false),
+        Store::create(&Paths::new(home.path()), work.path(), true),
+        cfg(work.path(), home.path()),
+        Arc::new(LocalEnv),
+    )
+    .with_processes(pm.clone());
+    let (h, task) = agent::spawn(agent);
+    let mut rx = h.subscribe();
+    h.prompt("sleep");
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::ToolStart { .. }) {}
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    h.steer("stop waiting");
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::AgentEnd { .. }) {}
+    assert!(t0.elapsed().as_secs() < 5);
+    assert_eq!(pm.running(), 1, "the command keeps running");
+    h.shutdown();
+    task.await.unwrap();
+    let reqs = faux.requests.lock().unwrap();
+    let sent = format!("{:?}", reqs[1].messages);
+    assert!(
+        sent.contains("moved to the process manager") && sent.contains("stop waiting"),
+        "{sent}"
+    );
 }
 
 #[tokio::test]
@@ -2348,6 +2387,130 @@ async fn loop_gives_up_after_five_failures() {
         },
         prompts: vec![]
     }));
+}
+
+/// A rejected image is replaced by a note and the request sent once more; later
+/// requests don't carry it either (L2.15).
+#[tokio::test]
+async fn rejected_image_is_dropped_and_resent() {
+    let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = Faux::new([
+        FauxReply::Fail(
+            ErrorKind::InvalidRequest,
+            "messages.0.content.1.image.source.base64: Could not process image".into(),
+        ),
+        FauxReply::text("seen"),
+        FauxReply::text("again"),
+    ]);
+    let agent = Agent::new(
+        Arc::new(faux.clone()),
+        vec![],
+        Store::create(&Paths::new(home.path()), work.path(), true),
+        cfg(work.path(), home.path()),
+        Arc::new(LocalEnv),
+    );
+    let (h, task) = agent::spawn(agent);
+    let mut rx = h.subscribe();
+    for content in [
+        vec![
+            Block::text("look"),
+            Block::Image {
+                mime_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+        ],
+        vec![Block::text("more")],
+    ] {
+        h.prompt_content(content);
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::AgentEnd { .. }) {}
+    }
+    h.shutdown();
+    task.await.unwrap();
+    let reqs = faux.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let has_image = |r: &Request| {
+        r.messages
+            .iter()
+            .any(|m| matches!(m, Message::User { content } if content.iter().any(|b| matches!(b, Block::Image { .. }))))
+    };
+    assert!(has_image(&reqs[0]));
+    assert!(!has_image(&reqs[1]) && !has_image(&reqs[2]));
+    assert!(format!("{:?}", reqs[2].messages).contains("[image removed: the provider rejected it]"));
+}
+
+/// An agent whose first `fails` calls are network errors naming `host` (L4.6).
+fn network_agent(fails: usize, host: &str, work: &Path, home: &Path) -> (Faux, Agent) {
+    let mut script: Vec<FauxReply> = (0..fails)
+        .map(|_| {
+            FauxReply::Fail(
+                ErrorKind::Network {
+                    host: Some(host.into()),
+                },
+                "network error: connect refused".into(),
+            )
+        })
+        .collect();
+    script.push(FauxReply::text("ok"));
+    let faux = Faux::new(script);
+    let agent = Agent::new(
+        Arc::new(faux.clone()),
+        vec![],
+        Store::create(&Paths::new(home), work, true),
+        cfg(work, home),
+        Arc::new(LocalEnv),
+    )
+    .with_retry_base(std::time::Duration::from_millis(5));
+    (faux, agent)
+}
+
+#[tokio::test]
+async fn network_down_waits_for_the_host_then_retries() {
+    let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    // Six failures: past the four loop retries, so the wait starts; the host answers.
+    let (faux, agent) = network_agent(6, &host, work.path(), home.path());
+    let (_a, events) = drive(agent, &["hi"]).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Stream(StreamEvent::Notice { text })
+            if text == &format!("network down: waiting for {host} (Esc to stop)"))),
+        "{events:?}"
+    );
+    assert_eq!(faux.requests.lock().unwrap().len(), 7);
+    assert!(events.contains(&AgentEvent::AgentEnd {
+        stop: StopReason::Stop,
+        prompts: vec![]
+    }));
+}
+
+#[tokio::test]
+async fn network_wait_stops_on_abort() {
+    let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let host = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let (_faux, agent) = network_agent(9, &host, work.path(), home.path());
+    let (h, task) = agent::spawn(agent);
+    let mut rx = h.subscribe();
+    h.prompt("hi");
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::Stream(StreamEvent::Notice { text }) if text.starts_with("network down"))
+    {
+    }
+    h.abort();
+    let t0 = std::time::Instant::now();
+    let end = loop {
+        if let AgentEvent::AgentEnd { stop, .. } = rx.recv().await.unwrap() {
+            break stop;
+        }
+    };
+    assert!(t0.elapsed().as_secs() < 2);
+    assert_eq!(end, StopReason::Aborted);
+    h.shutdown();
+    task.await.unwrap();
 }
 
 #[tokio::test]

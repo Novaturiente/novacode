@@ -89,6 +89,12 @@ pub enum ErrorKind {
     QuotaExhausted,
     Auth,
     Transient,
+    /// The request never got an HTTP status (connect, DNS, reset): the network, not the
+    /// server. `host` (`host:port`) is probed until it answers again (L4.6).
+    Network {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
     InvalidRequest,
     Aborted,
     Other,
@@ -96,7 +102,10 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     pub fn is_retryable(&self) -> bool {
-        matches!(self, ErrorKind::RateLimit { .. } | ErrorKind::Transient)
+        matches!(
+            self,
+            ErrorKind::RateLimit { .. } | ErrorKind::Transient | ErrorKind::Network { .. }
+        )
     }
 }
 
