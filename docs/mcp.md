@@ -55,6 +55,8 @@ Server names may use only letters, digits, `_` and `-`, can't be empty, and can'
 }
 ```
 
+For validation and completion in your editor, add `"$schema": "https://raw.githubusercontent.com/Novaturiente/novacode/main/schemas/mcp.schema.json"` at the top of the file. novacode ignores the key, and `novacode mcp add` puts it into a new `mcp.json`. The schema also flags unknown server fields (a typo such as `comand`), which novacode itself ignores.
+
 ### Server fields
 
 A server is stdio if it has `command`, and HTTP if it has `url`. If both are set, `url` wins.

@@ -21,13 +21,17 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const EARLY: u64 = 60_000;
 
 /// `oauth` in a server's config, for servers that don't allow dynamic registration.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct OAuthConfig {
+    /// A client id registered with the server.
     #[serde(default)]
     pub client_id: Option<String>,
+    /// Its secret, for confidential clients.
     #[serde(default)]
     pub client_secret: Option<String>,
+    /// Scopes to ask for, space-separated.
     #[serde(default)]
     pub scope: Option<String>,
     /// Fixed loopback port, for clients registered with an exact redirect URI.

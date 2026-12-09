@@ -56,15 +56,19 @@ impl ToolOutput {
 
 /// How a tool reaches the model (L5.16). Each tool declares its default; settings
 /// (`tools.<name>.exposure`) override it (L4.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
+// The schemars descriptions are what editors show for `mcp.json` (L7.4).
+#[schemars(description = "How a tool reaches the model.")]
 pub enum Exposure {
     /// Declared to the model.
     Listed,
     /// Callable only from codemode scripts (L7.5). `codemode` is pi's spelling.
     #[serde(alias = "codemode")]
+    #[schemars(description = "Callable only from codemode scripts.")]
     CodemodeOnly,
     /// Found through `tool_search` (L5.17).
+    #[schemars(description = "Found through `tool_search`.")]
     Deferred,
     /// Only the user and the UI use it.
     Hidden,

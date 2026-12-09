@@ -4,6 +4,8 @@
 
 Global settings live in `~/.novacode/settings.json` and project settings in `.novacode/settings.json` (read only when the folder is trusted). Both are JSON with comments; the project wins key by key, except `permissions` and `sandbox`, which are global only. Dotted keys are nested objects: `ui.theme` is `{"ui": {"theme": …}}`. A wrong value is reported by `novacode doctor` and treated as unset.
 
+For validation and completion in your editor, add `"$schema": "https://raw.githubusercontent.com/Novaturiente/novacode/main/schemas/settings.schema.json"` at the top of the file. novacode ignores the key, and adds it to a settings file it creates.
+
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `compat.claude` | bool | true | Also load skills, agents and commands from `~/.claude` and a trusted project's `.claude`. novacode's own folders win a name. `~/.agents/skills` loads either way. |

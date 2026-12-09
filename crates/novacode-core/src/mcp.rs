@@ -22,21 +22,32 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 const PROTOCOL: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Deserialize, Default)]
+// Doc comments here become `schemas/mcp.schema.json`. Unknown keys are ignored on
+// load; the schema flags them so editors catch typos.
+/// One server in `mcpServers`: stdio with `command`, HTTP with `url`.
+#[derive(Debug, Clone, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// stdio: the program to run. `${VAR}` and `${VAR:-default}` are expanded.
     #[serde(default)]
     pub command: Option<String>,
+    /// stdio: its arguments.
     #[serde(default)]
     pub args: Vec<String>,
+    /// stdio: extra environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// stdio: working folder, relative to the session's folder (default: that folder).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// HTTP: the streamable-HTTP endpoint. Wins over `command` when both are set.
     #[serde(default)]
     pub url: Option<String>,
+    /// HTTP: extra headers on every request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// One line shown to the model next to the server's name.
     #[serde(default)]
     pub description: Option<String>,
     /// listed | codemode-only (default) | deferred | hidden.
@@ -45,6 +56,7 @@ pub struct ServerConfig {
     /// Per-tool overrides: `{ "tool": { "exposure": "listed" } }`.
     #[serde(default)]
     pub tools: BTreeMap<String, ToolOverride>,
+    /// `true` skips the server.
     #[serde(default)]
     pub disabled: bool,
     /// Seconds without progress before a call fails (default 120).
@@ -55,17 +67,50 @@ pub struct ServerConfig {
     pub oauth: crate::mcp_oauth::OAuthConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ToolOverride {
+    /// How this tool reaches the model, over the server's `exposure`.
     #[serde(default)]
     pub exposure: Option<Exposure>,
 }
 
-#[derive(Deserialize, Default)]
+/// `mcp.json` / `.mcp.json` (Claude Code's format).
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct File {
+    /// Servers by name: letters, digits, `_` and `-`, without `__`.
     #[serde(default)]
     mcp_servers: BTreeMap<String, ServerConfig>,
+}
+
+/// The JSON Schema in `schemas/mcp.schema.json`, derived from [`ServerConfig`] plus what
+/// serde can't say: the ignored `$schema` and Claude's `type`, the name rule, the
+/// `codemode` alias.
+pub fn schema() -> Value {
+    let mut s = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": format!("{}mcp.schema.json", novacode_base::settings_doc::SCHEMA_BASE),
+        "$comment": "Generated from crates/novacode-core/src/mcp.rs; edit there and run its tests with UPDATE_SNAPSHOTS=1.",
+        "title": "novacode MCP servers (mcp.json, .mcp.json)",
+    });
+    if let (Some(s), Ok(Value::Object(derived))) =
+        (s.as_object_mut(), serde_json::to_value(schemars::schema_for!(File)))
+    {
+        for (k, v) in derived {
+            s.entry(k).or_insert(v);
+        }
+    }
+    s["properties"]["$schema"] = json!({"type": "string"});
+    s["properties"]["mcpServers"]["propertyNames"] = json!({"pattern": "^(?!.*__)[A-Za-z0-9_-]+$"});
+    s["$defs"]["ServerConfig"]["properties"]["type"] = json!({
+        "description": "Claude Code's transport hint; ignored (novacode goes by `command` or `url`).",
+        "enum": ["stdio", "http", "sse"]
+    });
+    if let Some(one_of) = s["$defs"]["Exposure"]["oneOf"].as_array_mut() {
+        one_of.push(json!({"description": "pi's spelling of `codemode-only`.", "const": "codemode"}));
+    }
+    s
 }
 
 /// Where each server came from, for `novacode mcp list`.
@@ -1032,6 +1077,11 @@ pub fn edit_global(home: &Path, name: &str, server: Option<Value>) -> std::io::R
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
+    if root.is_empty() {
+        // A new file links the published schema, so editors validate and complete it.
+        let url = format!("{}mcp.schema.json", novacode_base::settings_doc::SCHEMA_BASE);
+        root.insert("$schema".into(), url.into());
+    }
     let servers = root.entry("mcpServers").or_insert_with(|| json!({}));
     let Some(map) = servers.as_object_mut() else {
         return Ok(false);
@@ -1490,6 +1540,36 @@ for line in sys.stdin:
         ] {
             assert_eq!(fingerprint(&c, a), fingerprint(&c, b), "{:?}", c.args);
         }
+    }
+
+    #[test]
+    fn schema_file_matches_the_config_types() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/mcp.schema.json");
+        let text = format!("{:#}\n", schema());
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+            std::fs::write(file, &text).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(file).unwrap_or_default();
+        assert!(
+            on_disk == text,
+            "schemas/mcp.schema.json is stale: run with UPDATE_SNAPSHOTS=1"
+        );
+        let s = schema();
+        let server = &s["$defs"]["ServerConfig"];
+        assert_eq!(server["additionalProperties"], false);
+        assert!(server["properties"]["timeout"].is_object() && server["properties"]["type"].is_object());
+        assert!(s["$defs"]["OAuthConfig"]["properties"]["callbackPort"].is_object());
+        assert!(s["$defs"]["Exposure"].to_string().contains("codemode-only"));
+    }
+
+    #[test]
+    fn schema_key_is_ignored_and_written_to_a_new_file() {
+        let home = tempfile::tempdir().unwrap();
+        edit_global(home.path(), "a", Some(json!({"command": "x"}))).unwrap();
+        let text = std::fs::read_to_string(home.path().join("mcp.json")).unwrap();
+        assert!(text.contains("mcp.schema.json"), "{text}");
+        let (servers, warn) = load(home.path(), home.path(), false);
+        assert!(servers.len() == 1 && warn.is_empty(), "{warn:?}");
     }
 
     #[test]
