@@ -2144,6 +2144,10 @@ impl Agent {
                     return m;
                 };
                 let (kind, host) = (kind.clone(), host.clone());
+                // Host still answers: not the network (TLS, proxy), so waiting would retry forever.
+                if novacode_ai::http::reachable(&host, NET_PROBE_FIRST).await {
+                    return m;
+                }
                 self.hide_failed(m);
                 self.emit(AgentEvent::Stream(StreamEvent::Notice {
                     text: format!("network down: waiting for {host} (Esc to stop)"),

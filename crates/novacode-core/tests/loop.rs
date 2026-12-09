@@ -2466,11 +2466,22 @@ fn network_agent(fails: usize, host: &str, work: &Path, home: &Path) -> (Faux, A
 #[tokio::test]
 async fn network_down_waits_for_the_host_then_retries() {
     let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = l.local_addr().unwrap().to_string();
-    // Six failures: past the four loop retries, so the wait starts; the host answers.
+    // A free port, closed: the network is "down" until the listener comes back.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let host = addr.to_string();
+    let up = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        drop(l);
+    });
+    // Six failures: past the four loop retries, so the wait starts; the host answers on the next probe (~5 s).
     let (faux, agent) = network_agent(6, &host, work.path(), home.path());
     let (_a, events) = drive(agent, &["hi"]).await;
+    up.abort();
     assert!(
         events
             .iter()
@@ -2483,6 +2494,23 @@ async fn network_down_waits_for_the_host_then_retries() {
         stop: StopReason::Stop,
         prompts: vec![]
     }));
+}
+
+#[tokio::test]
+async fn reachable_host_is_not_a_network_wait() {
+    let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = l.local_addr().unwrap().to_string();
+    // The host takes connections but every request fails (TLS, proxy): give up, don't wait forever.
+    let (faux, agent) = network_agent(9, &host, work.path(), home.path());
+    let (_a, events) = drive(agent, &["hi"]).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Stream(StreamEvent::Notice { text }) if text.starts_with("network down"))),
+        "{events:?}"
+    );
+    assert_eq!(faux.requests.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
