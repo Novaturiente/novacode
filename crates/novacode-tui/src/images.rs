@@ -19,6 +19,28 @@ pub fn dimensions(_: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// A local image file as base64, when it is an image this build can draw.
+#[cfg(feature = "images")]
+pub fn file(path: &std::path::Path) -> Option<String> {
+    use base64::Engine;
+    // Bigger files would stall a layout; a screenshot is a few MB.
+    if !path.is_file() || std::fs::metadata(path).ok()?.len() > 20 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(not(feature = "images"))]
+pub fn file(_: &std::path::Path) -> Option<String> {
+    None
+}
+
 #[cfg(feature = "images")]
 pub use with::Images;
 
@@ -82,6 +104,11 @@ mod with {
                 picker: Picker::halfblocks(),
                 cache: HashMap::new(),
             }
+        }
+
+        /// A real graphics protocol, not half-blocks: Markdown images need one (L9.14).
+        pub fn graphics(&self) -> bool {
+            self.picker.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks
         }
 
         pub fn render(&mut self, f: &mut Frame, area: Rect, img: &Img) {

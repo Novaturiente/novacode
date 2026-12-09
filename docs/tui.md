@@ -383,6 +383,8 @@ A segment can also be an object: `{"id": "ctx", "format": "context {}", "style":
 | `ui.slow` | bool | Fewer frames and a slower spinner. Default: on over SSH or when the machine load is above its core count. |
 | `notifications.enabled` | bool, default true | When a turn ends, or novacode needs you, while you are not looking at it, send a terminal notification (OSC 777). In tmux it goes to every attached client, so it reaches you over SSH too. |
 
+**Images in replies.** A local image link in a reply's Markdown (`![plot](out/plot.png)`, relative to the session folder or absolute) is drawn inline once the reply is finished, up to 20 rows tall, with its alt text below. This needs Kitty, iTerm2 or Sixel graphics. With `halfblocks` or `off`, a missing file, a file that isn't a PNG, JPEG, GIF or WebP image, a link inside a table, or a web URL, the alt text shows as before.
+
 The terminal also decides some things through environment variables:
 
 | Variable | Used for |
