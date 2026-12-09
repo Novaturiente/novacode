@@ -126,7 +126,7 @@ const page = await mcp.notes["get-page"]({ id: hits[0].id });   // dashed names 
 return page;
 ```
 
-Inside scripts, `searchTools(query)`, `describeTool(name)` and `describeNamespace(server)` show what exists and the argument types. Tool calls from a script go through the same permission rules and hooks as direct calls.
+Inside scripts, `await api("<server>")` shows a server's tool signatures, `api("<server>.<tool>")` one tool, and `api({ query, namespace: "<server>" })` searches (see [tools.md](tools.md)). Tool calls from a script go through the same permission rules and hooks as direct calls.
 
 Write a good `description` for each server. Without a signature cache (below), the model only knows a `codemode-only` server by its name and that line.
 

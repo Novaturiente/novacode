@@ -208,7 +208,7 @@ const DESCRIPTION: &str = "Run a short JavaScript/TypeScript script that calls t
 `await tools.<name>(args)` calls any tool, deferred ones too (resolves to its full text output: never clipped or paged, so `JSON.parse(await tools.read({path}))` works; throws on error, and `tools.bash` throws on a non-zero exit with the output in the error); `await mcp.<server>.<tool>(args)` calls an MCP tool (`mcp.server[\"tool-name\"]` for dashed names) and resolves to an object when the tool has an output schema. A result with images resolves to `{text, images}`. \
 An uncaught error stops the script; the reply then lists the calls that ran. There are no Node or browser APIs (no require/import, fs, process, fetch, timers): everything goes through tools. \
 Use `Promise.all` for parallel calls. Only `text(v)`, `console.log(...)`, `image(dataUrl or an item of images)` and the `return` value reach you. \
-`await searchTools(query)`, `await describeTool(name)` and `await describeNamespace(server)` show what exists, its argument types and return type. `store(key, v)`/`load(key)` keep JSON across scripts. \
+Before first use, `return await api(...)` shows APIs as TypeScript: `api()` the tool groups, `api(\"<server>\")` its signatures, `api(\"<tool>\")` one tool (names in any spelling, several at once), `api({query, namespace?})` a search. `store(key, v)`/`load(key)` keep JSON across scripts. \
 Classifier models answer typed questions about JSON with probabilities: `await models.getAvailableOfType(\"classifier\")`, then \
 `await models.classify(model, {state, questions: {id: {type: \"choice\"|\"score\"|\"bool\", instructions, criteria}}})` (check `stopReason`).";
 
@@ -223,7 +223,7 @@ impl Codemode {
     pub fn with_signatures(servers: &[(String, String)], tools: &[ToolInfo]) -> Self {
         let mut description = DESCRIPTION.to_string();
         if !servers.is_empty() {
-            description.push_str("\nMCP servers (describeNamespace for their tools):");
+            description.push_str("\nMCP servers (api(\"<server>\") for their tools):");
             let mut used = 0;
             for (n, d) in servers {
                 description.push_str(&format!(
@@ -660,6 +660,8 @@ mod tests {
         assert!(line.ends_with(" — Find an issue by number"), "{line}");
         assert!(d.ends_with("\n- bare"), "{d}");
         assert!(!d.contains("other"));
+        assert!(d.contains("`return await api(...)` shows APIs"), "{d}");
+        assert!(d.contains("\nMCP servers (api(\"<server>\") for their tools):"), "{d}");
         // Without signatures the description is the plain server list.
         assert!(
             Codemode::new(&servers)
