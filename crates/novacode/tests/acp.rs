@@ -374,6 +374,75 @@ fn config_changes_report_applied_values_and_reject_invalid_values() {
     wait_for_exit(&mut ed.child);
 }
 
+/// A session's file under `home/sessions/<folder>/`.
+fn session_file(home: &std::path::Path, id: &str) -> std::path::PathBuf {
+    std::fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(format!("{id}.jsonl")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("no session file for {id}"))
+}
+
+#[test]
+fn session_fork_copies_a_live_session_under_a_new_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, cwd, script) = setup(dir.path(), "{\"text\":\"first answer\"}\n");
+    let mut ed = start(&cwd, &home, &script);
+    let init = ed.seen.iter().find(|m| m["id"] == 1).unwrap();
+    assert!(
+        init["result"]["agentCapabilities"]["sessionCapabilities"]["fork"].is_object(),
+        "{init}"
+    );
+    ed.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}));
+    let sid = ed.until(2, "once")["result"]["sessionId"].as_str().unwrap().to_string();
+    ed.send(
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[
+        {"type":"text","text":"first question"}]}}),
+    );
+    assert_eq!(ed.until(3, "once")["result"]["stopReason"], "end_turn");
+
+    // The source is still open in this adapter: the fork reads it without its lock.
+    ed.send(
+        json!({"jsonrpc":"2.0","id":4,"method":"session/fork","params":{"sessionId":sid,"cwd":cwd,"mcpServers":[]}}),
+    );
+    let fork = ed.until(4, "once");
+    let fid = fork["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{fork}"))
+        .to_string();
+    assert_ne!(fid, sid);
+    assert!(fork["result"]["configOptions"].is_array(), "{fork}");
+    assert!(
+        std::fs::read_to_string(session_file(&home, &fid))
+            .unwrap()
+            .contains("first question"),
+        "the fork holds the source's conversation"
+    );
+
+    // The fork is open and prompts on its own; the source file is untouched.
+    ed.send(
+        json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":fid,"prompt":[
+        {"type":"text","text":"only in the fork"}]}}),
+    );
+    assert_eq!(ed.until(5, "once")["result"]["stopReason"], "end_turn");
+    assert!(
+        std::fs::read_to_string(session_file(&home, &fid))
+            .unwrap()
+            .contains("only in the fork")
+    );
+    assert!(
+        !std::fs::read_to_string(session_file(&home, &sid))
+            .unwrap()
+            .contains("only in the fork")
+    );
+
+    ed.send(json!({"jsonrpc":"2.0","id":6,"method":"session/fork","params":{"sessionId":"nope","cwd":cwd}}));
+    assert!(ed.until(6, "once").get("error").is_some());
+    drop(ed.stdin);
+    wait_for_exit(&mut ed.child);
+}
+
 #[test]
 fn ask_user_is_an_elicitation_form() {
     let dir = tempfile::tempdir().unwrap();

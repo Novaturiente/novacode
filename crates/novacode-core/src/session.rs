@@ -439,7 +439,8 @@ impl Store {
             cur = self.entries[i].parent.as_deref();
         }
         path.reverse();
-        let mut s = Store::create(paths, cwd, self.path.is_none());
+        // A peeked copy has no path but came from disk: its fork is saved (ACP session/fork).
+        let mut s = Store::create(paths, cwd, self.path.is_none() && !self.on_disk);
         for e in path {
             s.push(e);
         }
@@ -1176,6 +1177,10 @@ mod tests {
         let listed = list(&paths, here.path());
         assert_eq!(listed, [f.path().unwrap().to_path_buf()], "resumable from here");
         assert!(s.path().unwrap().exists(), "original kept");
+        // A peeked (lock-free) copy of a live session forks to a saved file too.
+        let peeked = Store::peek(s.path().unwrap()).unwrap();
+        let p = peeked.fork_into(&paths, &leaf, here.path()).unwrap();
+        assert!(p.path().is_some_and(Path::exists), "peeked fork is saved");
     }
 
     /// L4.16: a failed write keeps entries in memory and the next one writes them in

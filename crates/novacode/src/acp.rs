@@ -204,7 +204,8 @@ impl Acp {
                     .session_capabilities(
                         acp::SessionCapabilities::new()
                             .list(acp::SessionListCapabilities::new())
-                            .close(acp::SessionCloseCapabilities::new()),
+                            .close(acp::SessionCloseCapabilities::new())
+                            .fork(acp::SessionForkCapabilities::new()),
                     );
                 Ok(to_value(
                     acp::InitializeResponse::new(ProtocolVersion::V1)
@@ -214,7 +215,7 @@ impl Acp {
             }
             "session/new" => {
                 let r: acp::NewSessionRequest = serde_json::from_value(params).map_err(bad)?;
-                let s = self.open(&r.cwd, None).await?;
+                let s = self.open(&r.cwd, None, false).await?;
                 Ok(to_value(
                     acp::NewSessionResponse::new(s.id.clone()).config_options(s.options()),
                 ))
@@ -225,8 +226,17 @@ impl Acp {
                 if let Some(old) = old {
                     old.close().await;
                 }
-                let s = self.open(&r.cwd, Some(&r.session_id.0)).await?;
+                let s = self.open(&r.cwd, Some(&r.session_id.0), true).await?;
                 Ok(to_value(acp::LoadSessionResponse::new().config_options(s.options())))
+            }
+            "session/fork" => {
+                let r: acp::ForkSessionRequest = serde_json::from_value(params).map_err(bad)?;
+                let fid = fork(&self.paths, &r.session_id.0, &r.cwd)?;
+                // The client has the history already, like `/fork`: no replay.
+                let s = self.open(&r.cwd, Some(&fid), false).await?;
+                Ok(to_value(
+                    acp::ForkSessionResponse::new(s.id.clone()).config_options(s.options()),
+                ))
             }
             "session/list" => {
                 let r: acp::ListSessionsRequest = serde_json::from_value(params).map_err(bad)?;
@@ -261,9 +271,9 @@ impl Acp {
         }
     }
 
-    /// Start a `--rpc` child in `cwd` (resuming `resume`), replay its history, and
-    /// keep translating its messages until it ends.
-    async fn open(self: &Arc<Self>, cwd: &Path, resume: Option<&str>) -> Result<Arc<Sess>, RpcError> {
+    /// Start a `--rpc` child in `cwd` (resuming `resume`), replay its history if
+    /// `replay`, and keep translating its messages until it ends.
+    async fn open(self: &Arc<Self>, cwd: &Path, resume: Option<&str>, replay: bool) -> Result<Arc<Sess>, RpcError> {
         let mut cmd = tokio::process::Command::new(crate::agents::own_exe());
         cmd.kill_on_drop(true)
             .arg("--rpc")
@@ -319,7 +329,7 @@ impl Acp {
         });
         // History comes right after hello: replay it before answering `session/load`.
         if let Some(ServerMsg::History { messages }) = next_msg(&mut lines).await
-            && resume.is_some()
+            && replay
         {
             s.replay(&messages);
         }
@@ -340,6 +350,21 @@ impl Acp {
         });
         Ok(s)
     }
+}
+
+/// `session/fork`: copy session `id`'s current branch to a new saved session filed
+/// under `cwd`, as `/clone` does. The source may be live (here or elsewhere), so it
+/// is read without its lock; a turn still being written is left out.
+fn fork(paths: &Paths, id: &str, cwd: &Path) -> Result<String, RpcError> {
+    use novacode_core::session::{self, Store};
+    let src = Store::peek(&session::find(paths, cwd, id).map_err(bad)?).map_err(internal)?;
+    let leaf = src
+        .branch()
+        .last()
+        .map(|e| e.id.clone())
+        .ok_or_else(|| bad("nothing to fork yet"))?;
+    let forked = src.fork_into(paths, &leaf, cwd).map_err(internal)?;
+    Ok(forked.id().to_string())
 }
 
 async fn next_msg(lines: &mut Lines) -> Option<ServerMsg> {
