@@ -29,6 +29,8 @@ One novacode process owns a session file at a time. Opening a session that is op
 
 When you quit, novacode prints `resume with: novacode -r <id>` if the session was saved. If it ended inside a worktree, the hint is `novacode -w <name> -r <id>`, which reopens it there from anywhere in the repo.
 
+**Terminals that restore sessions (OSC 7577).** In a terminal that sets `OSC7577_TOKEN` (the Program Resume Protocol), the window tells the terminal how to bring the session back after the terminal restarts: `novacode -r <id>` in the session's folder, with the flags that limit it as you typed them (`-m`, `--mode`, `--profile`, `--agent`, `--tools`, `--mcp`, `--no-context-files`), and `env NOVACODE_HOME=<dir>` first when you use another home. It reports again after `/new`, `/resume`, `/fork` and `/clone` (a new session once its first turn is saved), and clears it when you quit. Closing the terminal keeps it. novacode removes the token from its environment at start, so shells, MCP servers and subagents never get it.
+
 **A session remembers its folder.** When it moves (`/worktree`, `-w`, or the model's `enter_worktree`/`exit_worktree`), the new folder is saved in the session. `-r` and `-c` start in the folder the session was last in, wherever you run them from, so trust, project settings and context files are that folder's. If that folder is gone (a removed worktree), it uses the newest earlier folder that still exists, else the one it started in. `/resume` to a session that is in another folder restarts novacode there. With [`shell-init`](#worktrees) your shell ends up in that folder when you quit.
 
 Inside the UI:

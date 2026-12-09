@@ -190,6 +190,18 @@ pub fn compactions(n: u32, t: &Theme) -> Option<Value_> {
     (n > 0).then(|| Value_::text(format!("compacted ×{n}"), t.dim))
 }
 
+/// The idle line's `last reply 5m ago` (L9.12): nothing under a minute, then the largest unit only.
+pub fn reply_age(d: std::time::Duration) -> Option<String> {
+    let s = d.as_secs();
+    let n = match s {
+        ..60 => return None,
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    };
+    Some(format!("last reply {n} ago"))
+}
+
 /// Lay out every row. `values` holds the segments that have something to show;
 /// `ext` lists the extension segments for the `ext` placeholder (all of them).
 pub fn render(
@@ -324,5 +336,16 @@ mod tests {
         let c = Config::default();
         let ids: Vec<&str> = c.rows[0].right.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids[2..4], ["compactions", "ctx"]);
+    }
+
+    #[test]
+    fn reply_age_from_one_minute_in_one_unit() {
+        let age = |s| reply_age(std::time::Duration::from_secs(s));
+        assert_eq!(age(0), None);
+        assert_eq!(age(59), None);
+        assert_eq!(age(60).as_deref(), Some("last reply 1m ago"));
+        assert_eq!(age(35 * 60 + 42).as_deref(), Some("last reply 35m ago"));
+        assert_eq!(age(3600 + 15 * 60).as_deref(), Some("last reply 1h ago"));
+        assert_eq!(age(2 * 86_400 + 3 * 3600).as_deref(), Some("last reply 2d ago"));
     }
 }

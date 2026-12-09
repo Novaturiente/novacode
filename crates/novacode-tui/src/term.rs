@@ -17,6 +17,21 @@ use std::thread::ThreadId;
 pub type Term = Terminal<CrosstermBackend<Stdout>>;
 
 static KITTY: AtomicBool = AtomicBool::new(false);
+/// Sequences for the terminal itself (OSC 7577 reports), written between frames.
+static RAW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Queue `s` for the terminal; the UI loop writes it before its next frame, so it never lands mid-frame.
+pub fn queue_raw(s: &str) {
+    RAW.lock().unwrap().push_str(s);
+}
+
+/// Write what [`queue_raw`] holds to `out` (the UI loop's backend, or stdout once the UI is gone).
+pub fn flush_raw(out: &mut impl Write) {
+    let s = std::mem::take(&mut *RAW.lock().unwrap());
+    if !s.is_empty() {
+        let _ = out.write_all(s.as_bytes()).and_then(|_| out.flush());
+    }
+}
 /// The thread that runs the UI loop; only its panics tear the terminal down.
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
