@@ -625,6 +625,8 @@ pub struct App {
     /// reply streaming now). `None` until the first usage arrives (G1).
     task_tokens: Option<(u64, u64)>,
     started: Instant,
+    /// When the last assistant reply of this window arrived; shown idle after a minute (L9.12).
+    last_reply: Option<Instant>,
     #[cfg(feature = "images")]
     images: Option<crate::images::Images>,
 }
@@ -755,6 +757,7 @@ impl App {
             task_started: None,
             task_tokens: None,
             started: clock::now(),
+            last_reply: None,
             #[cfg(feature = "images")]
             images: None,
         }
@@ -982,9 +985,12 @@ impl App {
                     t.1 = 0;
                 }
             }
-            AgentEvent::Message(Message::Assistant(a)) if a.usage.output > 0 => {
-                let t = self.task_tokens.get_or_insert_default();
-                *t = (t.0 + a.usage.output, 0);
+            AgentEvent::Message(Message::Assistant(a)) => {
+                self.last_reply = Some(clock::now());
+                if a.usage.output > 0 {
+                    let t = self.task_tokens.get_or_insert_default();
+                    *t = (t.0 + a.usage.output, 0);
+                }
             }
             _ => {}
         }
@@ -1280,6 +1286,14 @@ impl App {
             self.send(Cmd::Processes);
         }
         before != self.panel.visible || (self.panel.visible && self.busy) || popup
+    }
+
+    /// Idle after a reply: when its shown age next changes, the next whole minute since it (L9.12).
+    /// The UI loop wakes then instead of ticking while idle.
+    pub fn reply_age_due(&self) -> Option<Instant> {
+        let r = self.last_reply.filter(|_| !self.busy && !self.compacting)?;
+        let mins = clock::since(r).as_secs() / 60 + 1;
+        Some(r + Duration::from_secs(mins * 60))
     }
 
     /// The `/ps` popup is open: it needs the 1 s ticker for live output.
@@ -2908,6 +2922,12 @@ impl App {
         } else {
             left.push(Span::styled(" ● ", t.dim));
             left.push(Span::styled("ready", t.dim));
+            if let Some(age) = self
+                .last_reply
+                .and_then(|r| crate::statusline::reply_age(clock::since(r)))
+            {
+                left.push(Span::styled(format!(" · {age}"), t.dim));
+            }
         }
         if let Some((msg, at)) = &self.flash {
             if clock::since(*at) < Duration::from_secs(3) {

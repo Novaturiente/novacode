@@ -78,6 +78,8 @@ pub async fn run_in(
     let mut last_draw = Instant::now() - FRAME;
     let mut deadline: Option<tokio::time::Instant> = None;
     let res = loop {
+        // Between frames: an OSC 7577 report from the host (L8.4).
+        term::flush_raw(t.backend_mut());
         if app.suspend {
             app.suspend = false;
             if let Err(e) = term::suspend(t) {
@@ -134,6 +136,7 @@ pub async fn run_in(
         if let Some(e) = app.exit.take() {
             break Ok(e);
         }
+        let age_due = app.reply_age_due().map(tokio::time::Instant::from_std);
         tokio::select! {
             biased;
             ev = input.next() => match ev {
@@ -157,6 +160,10 @@ pub async fn run_in(
                 }
             }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {}
+            // Idle: one wake per minute while the last reply's age shows (L9.12).
+            _ = tokio::time::sleep_until(age_due.unwrap_or_else(tokio::time::Instant::now)), if age_due.is_some() => {
+                app.dirty = true;
+            }
         }
     };
     if let Ok(e) = &res {

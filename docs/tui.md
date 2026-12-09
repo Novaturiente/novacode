@@ -355,7 +355,7 @@ Segments:
 
 | Segment | Shows |
 |---|---|
-| `activity` | `ready`, a spinner while working (`compacting context` during a compaction), or what it waits for. |
+| `activity` | `ready`, a spinner while working (`compacting context` during a compaction), or what it waits for. Idle for a minute or more after a reply, it adds the reply's age: `ready · last reply 5m ago` (minutes, then hours, then days). |
 | `model` | Model id (without the provider, like pi) and thinking level. |
 | `thinking` | Thinking level alone. |
 | `cwd`, `git` | Folder and branch. |

@@ -40,6 +40,7 @@ mod import;
 mod login;
 mod models;
 mod relay;
+mod resume_osc;
 mod schedule;
 mod serve;
 mod stats;
@@ -475,6 +476,8 @@ fn relocated_caches(cargo_home: Option<&std::ffi::OsStr>, gopath: Option<&std::f
 fn main() -> ExitCode {
     // First, while nothing else is open: no inherited descriptor reaches commands (L6.5).
     sbx::close_inherited_fds();
+    // Before any thread: children must not inherit the terminal's OSC 7577 token (L8.4).
+    resume_osc::take_token();
     let cli = Cli::parse();
     let paths = match Paths::from_env() {
         Ok(p) => p,
@@ -2859,11 +2862,18 @@ fn restart(id: &str) -> anyhow::Error {
     #[cfg(unix)]
     let err = {
         use std::os::unix::process::CommandExt;
-        std::process::Command::new(exe).args(args).exec()
+        std::process::Command::new(exe)
+            .args(args)
+            .envs(resume_osc::token_env())
+            .exec()
     };
     // shortcut: no exec on Windows, so this process waits for the new one and exits with its code; fine until the waiting parent's memory matters.
     #[cfg(windows)]
-    let err = match std::process::Command::new(exe).args(args).status() {
+    let err = match std::process::Command::new(exe)
+        .args(args)
+        .envs(resume_osc::token_env())
+        .status()
+    {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(e) => e,
     };
@@ -3006,8 +3016,11 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
     // Kept across reload, rewind and session swaps: the old frame stays up meanwhile.
     let mut screen: Option<Screen> = None;
     let mut first = true;
+    resume_osc::enable(ctx.paths.home());
     loop {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        // L8.4: the command that resumes this session, for the terminal.
+        let resume = (store.id().to_string(), store.path().map(Path::to_path_buf));
         let (live, task) = start_session(
             &ctx,
             store,
@@ -3056,10 +3069,15 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
             let _ = etx.send(ev);
         }
         let mut events = handle.subscribe();
+        let resume_ = resume.clone();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(e) => {
+                        // A new session's file exists once its first turn is written.
+                        if matches!(e, AgentEvent::Settled) {
+                            resume_osc::report_if_none(&resume_.0, resume_.1.as_deref());
+                        }
                         if etx.send(e).is_err() {
                             break;
                         }
@@ -3149,6 +3167,7 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
                 screen.insert(Screen(novacode_tui::term::enter()?))
             }
         };
+        resume_osc::report(&resume.0, resume.1.as_deref());
         // A signal ends the window like /quit, so processes and subagents are stopped below.
         let mut signalled = false;
         let res = tokio::select! {
@@ -3284,6 +3303,8 @@ async fn interactive_loop(mut ctx: Ctx, mut store: Store, mut model: String) -> 
             // The terminal may be gone: no worktree question, no resume hint (stderr writes would panic).
             Exit::Quit if signalled => return Ok(ExitCode::SUCCESS),
             Exit::Quit => {
+                // The user quit: no resume (a signal above keeps it, the terminal is closing).
+                resume_osc::clear();
                 // The agent keeps the process cwd on the session's folder (worktree moves included).
                 let mut dir = std::env::current_dir().unwrap_or_else(|_| ctx.cwd.clone());
                 let mut wt = novacode_tools::worktree::here(&dir)

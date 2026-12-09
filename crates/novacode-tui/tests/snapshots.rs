@@ -1003,6 +1003,30 @@ fn activity_line_counts_the_turns_output_tokens() {
     assert!(!status(&mut a).contains("tokens"), "{}", status(&mut a));
 }
 
+/// L9.12: once idle for a minute after a reply, the idle line says how long ago it came.
+#[test]
+fn idle_line_shows_the_last_replys_age_after_a_minute() {
+    use std::time::Duration;
+    let (mut a, _rx) = app(vec![]);
+    a.on_agent(AgentEvent::AgentStart);
+    a.on_agent(AgentEvent::Message(assistant(
+        vec![Block::text("hi")],
+        StopReason::Stop,
+    )));
+    a.on_agent(AgentEvent::Settled);
+    novacode_tui::clock::advance(Duration::from_secs(59));
+    assert!(!status(&mut a).contains("last reply"), "{}", status(&mut a));
+    novacode_tui::clock::advance(Duration::from_secs(5 * 60));
+    assert!(
+        status(&mut a).contains("ready · last reply 5m ago"),
+        "{}",
+        status(&mut a)
+    );
+    // Not while working: the busy line has its own timer.
+    a.on_agent(AgentEvent::AgentStart);
+    assert!(!status(&mut a).contains("last reply"), "{}", status(&mut a));
+}
+
 #[test]
 fn activity_line_names_a_rebound_interrupt_key() {
     let mut i = init(vec![], None);
