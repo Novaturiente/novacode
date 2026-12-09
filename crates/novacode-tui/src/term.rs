@@ -263,15 +263,18 @@ pub fn copy(text: &str) {
     let mut out = stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
-    let helper = if cfg!(target_os = "macos") {
-        Some("pbcopy")
+    // wl-copy guesses the MIME type from the content; text that looks like something else
+    // (e.g. HTML or a path) then pastes wrong or not at all.
+    let helper: Option<(&str, &[&str])> = if cfg!(target_os = "macos") {
+        Some(("pbcopy", &[]))
     } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        Some("wl-copy")
+        Some(("wl-copy", &["--type", "text/plain"]))
     } else {
         None
     };
-    if let Some(helper) = helper
+    if let Some((helper, args)) = helper
         && let Ok(mut child) = std::process::Command::new(helper)
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

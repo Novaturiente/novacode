@@ -2779,12 +2779,24 @@ async fn serve_headless(ctx: &Ctx, store: Store, model: String) -> anyhow::Resul
     }
     let on_signal = host.hub.clone();
     tokio::spawn(async move {
-        // SIGTERM too (a parent's `stop`): end cleanly so the processes are stopped below.
+        // SIGTERM too (a parent's `stop`), and SIGHUP (the terminal closed): end cleanly so the
+        // session is saved and the processes are stopped below.
         let int = async {
             if tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
             }
         };
+        #[cfg(unix)]
+        let hup = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let hup = std::future::pending::<()>();
         let term = async {
             #[cfg(unix)]
             let s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
@@ -2801,6 +2813,7 @@ async fn serve_headless(ctx: &Ctx, store: Store, model: String) -> anyhow::Resul
         tokio::select! {
             _ = int => {}
             _ = term => {}
+            _ = hup => {}
         }
         on_signal.stop();
     });
