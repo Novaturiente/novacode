@@ -128,9 +128,30 @@ async fn run<W: Wire>(
 async fn send(req: reqwest::RequestBuilder, limit: Duration) -> Result<reqwest::Response, Failure> {
     match tokio::time::timeout(limit, req.send()).await {
         Err(_) => Err((ErrorKind::Transient, format!("no response headers within {limit:?}"))),
-        Ok(Err(e)) => Err((ErrorKind::Transient, format!("network error: {e}"))),
+        Ok(Err(e)) => Err((network_kind(&e), format!("network error: {e}"))),
         Ok(Ok(resp)) => Ok(resp),
     }
+}
+
+/// A send that failed before any HTTP status: connect, DNS, connect timeout or a
+/// reset is the network (L4.6), with the host to probe; anything else stays transient.
+fn network_kind(e: &reqwest::Error) -> ErrorKind {
+    if !(e.is_connect() || e.is_timeout() || e.is_request()) {
+        return ErrorKind::Transient;
+    }
+    let host = e
+        .url()
+        .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)));
+    ErrorKind::Network { host }
+}
+
+/// Whether `host` (`host:port`) takes a TCP connection within `limit`: the probe
+/// the agent loop waits on while the network is down (L4.6).
+pub async fn reachable(host: &str, limit: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(limit, tokio::net::TcpStream::connect(host)).await,
+        Ok(Ok(_))
+    )
 }
 
 async fn stream_body<W: Wire>(
@@ -319,5 +340,26 @@ mod tests {
         let (kind, msg) = send(req, Duration::from_millis(200)).await.unwrap_err();
         assert_eq!(kind, ErrorKind::Transient);
         assert!(msg.contains("no response headers"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_a_network_error_with_its_host() {
+        // A port nobody listens on: bind, note it, close.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let req = client().post(format!("http://{addr}/v1")).body("x");
+        let (kind, _) = send(req, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(
+            kind,
+            ErrorKind::Network {
+                host: Some(addr.to_string())
+            }
+        );
+        assert!(kind.is_retryable());
+        assert!(!reachable(&addr.to_string(), Duration::from_secs(1)).await);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(reachable(&l.local_addr().unwrap().to_string(), Duration::from_secs(1)).await);
     }
 }
