@@ -433,6 +433,12 @@ fn guess_status(e: &Value) -> u16 {
         "timed out",
         "upstream",
         "internal",
+        // Gateway wordings for dropped connections and load shedding (L2).
+        "connection was reset",
+        "ended the response before it was complete",
+        "request rate increased too quickly",
+        "repeat the request later",
+        "admission ceiling",
     ]) {
         500
     } else {
@@ -624,6 +630,14 @@ impl Wire for State {
             }
         }
         if let Some(f) = choice["finish_reason"].as_str() {
+            // Some gateways end a failed generation with "error": retry it, not a normal stop (L2).
+            if f == "error" {
+                self.close_all(b).await;
+                return Err((
+                    ErrorKind::Transient,
+                    "provider ended the stream with finish_reason error".into(),
+                ));
+            }
             self.finish = Some(match f {
                 "length" => StopReason::Length,
                 "tool_calls" | "function_call" => StopReason::ToolUse,
@@ -846,6 +860,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_reason_error_is_transient() {
+        let (mut b, _rx) = http::channel("ds", "m");
+        let mut st = State::default();
+        let ev = SseEvent {
+            event: String::new(),
+            data: r#"{"choices":[{"delta":{"content":"x"},"finish_reason":"error"}]}"#.into(),
+        };
+        let err = match st.on_event(&ev, &mut b).await {
+            Err(e) => e,
+            Ok(_) => st.at_eof(&mut b).await.unwrap_err(),
+        };
+        assert_eq!(err.0, ErrorKind::Transient);
+    }
+
+    #[tokio::test]
     async fn tool_calls_without_index_stay_apart() {
         let m = run_stream(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"ls","arguments":"{\"p"}}]}}]}"#,
@@ -918,5 +947,15 @@ mod tests {
             ErrorKind::InvalidRequest,
             "before any output a 400 stays a request error"
         );
+        for msg in [
+            "The connection was reset",
+            "The peer ended the response before it was complete",
+            "Request rate increased too quickly",
+            "Please repeat the request later",
+            "Admission ceiling reached",
+        ] {
+            let data = json!({ "error": { "message": msg } }).to_string();
+            assert_eq!(err(&data).await, ErrorKind::Transient, "{msg}");
+        }
     }
 }

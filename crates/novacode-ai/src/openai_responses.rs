@@ -295,6 +295,8 @@ fn convert(history: &[Message], ns: &str, model: &str) -> Vec<Value> {
                                 "call_id": call.id,
                                 "name": call.name,
                                 "arguments": call.arguments.to_string(),
+                                // Without it GPT-6.2 drops the paired reasoning as a prefix mismatch (L2).
+                                "status": "completed",
                             });
                             // The item id pairs the call with its reasoning; only valid for the same model.
                             if let Some(id) = replay(&call.replay).and_then(|d| d["item_id"].as_str().map(String::from))
@@ -641,7 +643,7 @@ mod tests {
         assert_eq!(input[2]["id"], "msg_1");
         assert_eq!(
             input[3],
-            json!({ "type": "function_call", "call_id": "call_1", "name": "read", "arguments": r#"{"path":"a"}"#, "id": "fc_1" })
+            json!({ "type": "function_call", "call_id": "call_1", "name": "read", "arguments": r#"{"path":"a"}"#, "id": "fc_1", "status": "completed" })
         );
         assert_eq!(
             input[4],

@@ -526,6 +526,11 @@ impl Wire for State {
             })
             .await;
         }
+        // A blocked prompt comes with no candidates; sending it again gets the same answer (L2).
+        if let Some(reason) = r["promptFeedback"]["blockReason"].as_str() {
+            self.close(b).await;
+            return Err((ErrorKind::Other, format!("Gemini blocked the prompt: {reason}")));
+        }
         let Some(cand) = r["candidates"].get(0) else {
             return Ok(None);
         };
@@ -577,6 +582,11 @@ impl Wire for State {
             self.finish = Some(match f {
                 "MAX_TOKENS" => StopReason::Length,
                 "STOP" | "FINISH_REASON_UNSPECIFIED" => StopReason::Stop,
+                // A garbled reply from the server side; another try usually works (L2.8).
+                "MALFORMED_RESPONSE" => {
+                    self.close(b).await;
+                    return Err((ErrorKind::Transient, "model stopped: MALFORMED_RESPONSE".into()));
+                }
                 // MALFORMED_FUNCTION_CALL, SAFETY, RECITATION…: an error the loop can see.
                 other => {
                     self.close(b).await;
@@ -756,6 +766,28 @@ mod tests {
         b.finish(stop).await;
         let m = collect(rx).await;
         assert_eq!(m.tool_calls().next().unwrap().arguments, json!({}));
+    }
+
+    #[tokio::test]
+    async fn blocked_prompt_fails_for_good_and_malformed_response_is_retried() {
+        let run = |d: &'static str| async move {
+            let (mut b, _rx) = http::channel("gemini", "gemini-3-flash");
+            let mut st = State::default();
+            let ev = SseEvent {
+                event: String::new(),
+                data: d.into(),
+            };
+            match st.on_event(&ev, &mut b).await {
+                Err(e) => e,
+                Ok(_) => st.at_eof(&mut b).await.unwrap_err(),
+            }
+        };
+        let err = run(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#).await;
+        assert_eq!(err, (ErrorKind::Other, "Gemini blocked the prompt: SAFETY".into()));
+        let err = run(r#"{"candidates":[{"content":{"parts":[]},"finishReason":"MALFORMED_RESPONSE"}]}"#).await;
+        assert_eq!(err.0, ErrorKind::Transient);
+        let err = run(r#"{"candidates":[{"content":{"parts":[]},"finishReason":"SAFETY"}]}"#).await;
+        assert_eq!(err.0, ErrorKind::Other);
     }
 
     #[tokio::test]
