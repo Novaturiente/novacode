@@ -308,7 +308,7 @@ To set variables for the program, add `"env": {"MY_VAR": "1"}`.
 | novacode → program | `cancel` (notification) | `{id}`: the user stopped the call |
 
 - `messages` is novacode's own message JSON, the same as `session.messages()`. `tools` is a list of `{name, description, schema}`. `thinking` is `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `null`. `session` is the session id.
-- The error `kind` decides what novacode does next: `overflow` (context too long: compact and retry), `rate_limit` and `transient` (retry later), `quota_exhausted`, `auth`, `invalid_request`, `aborted`, or `other` (also used for an unknown kind). Those last ones end the call and show the error.
+- The error `kind` decides what novacode does next: `overflow` (context too long: compact and retry), `rate_limit` and `transient` (retry later), `network` with an optional `host` (`"host:port"`; retry later, then wait until that host takes a TCP connection again), `quota_exhausted`, `auth`, `invalid_request`, `aborted`, or `other` (also used for an unknown kind). Those last ones end the call and show the error.
 - If the program exits during a call, the call fails with `the provider program exited`.
 - stderr goes to novacode's stderr. Project settings only apply in trusted folders, so a repo can't start a provider program on its own.
 
