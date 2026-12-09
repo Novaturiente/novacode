@@ -40,6 +40,7 @@ Project settings, project MCP servers and project skills load only in folders yo
 - **Accounts:** `/account <name>` switches to an existing subscription account. The bare `/account` picker is not displayed; use the named command instead.
 - **Context use:** Zed shows the context in use against the model's window. Compaction shows as an entry in the thread.
 - **History:** past sessions of the folder are listed in Zed's thread history and reopen with their messages and tool calls.
+- **Fork:** an editor that offers fork (ACP `session/fork`) copies a thread's conversation into a new session with its own id, like `/clone` in the terminal. The original is left as it was, and a turn still running in it is not copied.
 
 ## What still needs the terminal
 
@@ -47,7 +48,7 @@ Every editor session is a live session, so `novacode attach <id>` opens it in a 
 
 - steering a running turn (Zed has no steer for external agents);
 - `/ps` and the side panels (processes, usage, timing, files) and extension panels;
-- `/tree`, rewind, fork and `/resume`;
+- `/tree`, rewind, forking from an earlier prompt and `/resume`;
 - login and `novacode doctor`;
 - answering an `ask_user` question in an editor that has no forms.
 
