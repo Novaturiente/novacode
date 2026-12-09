@@ -219,6 +219,8 @@ mod tests {
     }
 
     /// The expected sequences are pi's `formatProgramResume`/`formatProgramResumeClear` output for the same input.
+    // Unix paths: `/home/u/proj` isn't absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn formats_like_pi() {
         let a = strings(&["novacode", "-r", "abc", "--tools", "read,grep"]);
@@ -232,6 +234,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_what_the_protocol_cannot_carry() {
         let ok = strings(&["novacode", "-r", "abc"]);

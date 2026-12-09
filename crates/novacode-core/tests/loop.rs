@@ -2472,8 +2472,9 @@ async fn network_down_waits_for_the_host_then_retries() {
         .local_addr()
         .unwrap();
     let host = addr.to_string();
+    // Up after the first probe has failed: a refused connect takes ~2 s on Windows.
     let up = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let l = tokio::net::TcpListener::bind(addr).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         drop(l);
