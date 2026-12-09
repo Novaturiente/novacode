@@ -27,6 +27,15 @@ fn rel(p: &Path, base: &Path) -> String {
     novacode_base::platform::slash_path(p.strip_prefix(base).unwrap_or(p))
 }
 
+/// A glob whose `*` stays in one folder (`src/*.rs` skips `src/a/b.rs`); `**` crosses.
+/// A leading `./` is dropped: paths are matched relative to the search root.
+fn glob(p: &str) -> Result<globset::GlobMatcher, globset::Error> {
+    globset::GlobBuilder::new(p.trim_start_matches("./"))
+        .literal_separator(true)
+        .build()
+        .map(|g| g.compile_matcher())
+}
+
 /// Run blocking search work off the async threads.
 async fn blocking<F: FnOnce() -> ToolOutput + Send + 'static>(f: F) -> ToolOutput {
     tokio::task::spawn_blocking(f)
@@ -125,14 +134,8 @@ fn grep(a: GrepArgs, root: PathBuf, cwd: PathBuf, cancel: CancellationToken) -> 
         Ok(m) => m,
         Err(e) => return ToolOutput::error(format!("bad pattern: {e}")),
     };
-    // Paths are matched relative to `path`, so a leading `./` would match nothing.
-    let glob = match a
-        .glob
-        .as_deref()
-        .map(|g| globset::Glob::new(g.trim_start_matches("./")))
-        .transpose()
-    {
-        Ok(g) => g.map(|g| g.compile_matcher()),
+    let glob = match a.glob.as_deref().map(glob).transpose() {
+        Ok(g) => g,
         Err(e) => return ToolOutput::error(format!("bad glob: {e}")),
     };
     let ctxn = a.context.unwrap_or(0).min(10);
@@ -228,9 +231,8 @@ impl Tool for Find {
             let root = ctx.path(a.path.as_deref().unwrap_or("."));
             let cancel = ctx.cancel.clone();
             blocking(move || {
-                // Paths are matched relative to `path`, so a leading `./` would match nothing.
-                let g = match globset::Glob::new(a.pattern.trim_start_matches("./")) {
-                    Ok(g) => g.compile_matcher(),
+                let g = match glob(&a.pattern) {
+                    Ok(g) => g,
                     Err(e) => return ToolOutput::error(format!("bad glob: {e}")),
                 };
                 let by_name = !a.pattern.contains('/');
@@ -377,6 +379,26 @@ mod tests {
         assert_eq!(text(&o), "src/a.rs:2: fn beta() {}");
         let o = Ls.execute(json!({}), &c).await;
         assert_eq!(text(&o), ".git/\n.gitignore\nb.txt\nignored/\nsrc/");
+    }
+
+    #[tokio::test]
+    async fn star_stays_in_one_folder_and_double_star_crosses() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir_all(p.join("src/a")).unwrap();
+        std::fs::write(p.join("src/top.rs"), "needle\n").unwrap();
+        std::fs::write(p.join("src/a/deep.rs"), "needle\n").unwrap();
+        let c = ctx(p);
+        let o = Find.execute(json!({"pattern": "src/*.rs"}), &c).await;
+        assert_eq!(text(&o), "src/top.rs");
+        let o = Find.execute(json!({"pattern": "src/**/*.rs"}), &c).await;
+        assert_eq!(text(&o), "src/a/deep.rs\nsrc/top.rs");
+        let o = Find.execute(json!({"pattern": "*.rs"}), &c).await;
+        assert_eq!(text(&o), "src/a/deep.rs\nsrc/top.rs");
+        let o = Grep.execute(json!({"pattern": "needle", "glob": "src/*.rs"}), &c).await;
+        assert_eq!(text(&o), "src/top.rs:1: needle");
+        let o = Grep.execute(json!({"pattern": "needle", "glob": "*.rs"}), &c).await;
+        assert_eq!(text(&o).lines().count(), 2);
     }
 
     #[tokio::test]

@@ -55,22 +55,32 @@ fn words(s: &str) -> Vec<String> {
 
 /// BM25 (k1 1.2, b 0.75) over name (counted twice) and description.
 pub fn rank<'a>(tools: &'a [ToolDef], query: &str) -> Vec<(&'a ToolDef, f64)> {
+    let docs: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.description.as_str()))
+        .collect();
+    rank_by(&docs, query).into_iter().map(|(i, s)| (&tools[i], s)).collect()
+}
+
+/// [`rank`] over plain `(name, description)` pairs, for codemode's `searchTools`
+/// (its tools aren't `ToolDef`s): indices with scores, best first, misses dropped.
+pub fn rank_by(tools: &[(&str, &str)], query: &str) -> Vec<(usize, f64)> {
     let docs: Vec<Vec<String>> = tools
         .iter()
-        .map(|t| {
-            let mut d = words(&t.name);
-            d.extend(words(&t.name));
-            d.extend(words(&t.description));
+        .map(|(name, description)| {
+            let mut d = words(name);
+            d.extend(words(name));
+            d.extend(words(description));
             d
         })
         .collect();
     let n = docs.len() as f64;
     let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
     let q = words(query);
-    let mut out: Vec<(&ToolDef, f64)> = tools
+    let mut out: Vec<(usize, f64)> = docs
         .iter()
-        .zip(&docs)
-        .map(|(t, d)| {
+        .enumerate()
+        .map(|(i, d)| {
             let score = q
                 .iter()
                 .map(|w| {
@@ -80,11 +90,11 @@ pub fn rank<'a>(tools: &'a [ToolDef], query: &str) -> Vec<(&'a ToolDef, f64)> {
                     idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * d.len() as f64 / avg.max(1.0)))
                 })
                 .sum::<f64>();
-            (t, score)
+            (i, score)
         })
         .filter(|(_, s)| *s > 0.0)
         .collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| tools[a.0].0.cmp(tools[b.0].0)));
     out
 }
 

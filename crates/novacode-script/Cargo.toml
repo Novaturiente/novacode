@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+novacode-tools.workspace = true
 rquickjs = { version = "0.14", features = ["futures", "loader"] }
 oxc_allocator = "0.154"
 oxc_ast = "0.154"

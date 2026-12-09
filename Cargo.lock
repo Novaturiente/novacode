@@ -2087,6 +2087,7 @@ name = "novacode-script"
 version = "0.12.1"
 dependencies = [
  "futures-util",
+ "novacode-tools",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
