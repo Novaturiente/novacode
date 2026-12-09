@@ -1073,6 +1073,9 @@ impl App {
             }
             AgentEvent::CwdChanged { cwd, branch } => {
                 self.files = None;
+                if self.tr.image_dir.is_some() {
+                    self.tr.image_dir = Some(cwd.clone().into());
+                }
                 self.init.cwd = cwd;
                 self.init.branch = branch;
             }
@@ -1249,6 +1252,9 @@ impl App {
     /// Turn on images (L9.14) with the detected terminal protocol.
     #[cfg(feature = "images")]
     pub fn set_images(&mut self, i: crate::images::Images) {
+        if i.graphics() {
+            self.tr.image_dir = Some(self.init.cwd.clone().into());
+        }
         self.images = Some(i);
         self.tr.image_rows = 16;
         for t in &mut self.tr.turns {

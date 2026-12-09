@@ -1,10 +1,12 @@
 //! Markdown to wrapped, styled lines (L9.6) with pulldown-cmark.
 
 use crate::theme::Theme;
+use crate::transcript::Img;
 use crate::wrap::{self, sanitize};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::path::{Path, PathBuf};
 use unicode_width::UnicodeWidthStr;
 
 const OPTS: Options = Options::ENABLE_TABLES
@@ -19,7 +21,58 @@ pub fn render(md: &str, width: usize, t: &Theme, highlight: bool) -> Vec<Line<'s
 /// [`render`] with each table's columns at least `tables` wide (by table, then column):
 /// a streamed reply keeps the widths its tables reached while streaming (TS3).
 pub fn render_widened(md: &str, width: usize, t: &Theme, highlight: bool, tables: &[Vec<usize>]) -> Vec<Line<'static>> {
-    let mut r = R::new(t, highlight, width);
+    parse(R::new(t, highlight, width), md, tables)
+}
+
+/// Local images in a finished reply, drawn inline (L9.14).
+pub struct Inline {
+    /// Where relative paths resolve: the session cwd.
+    dir: PathBuf,
+    /// Tallest an image may be, in rows.
+    rows: usize,
+    /// (first reserved line, rows, image) of each image drawn.
+    pub placed: Vec<(usize, usize, Img)>,
+}
+
+impl Inline {
+    pub fn new(dir: &Path, rows: usize) -> Self {
+        Inline {
+            dir: dir.to_path_buf(),
+            rows,
+            placed: Vec::new(),
+        }
+    }
+}
+
+/// The file a Markdown image link points at: relative to `dir`, absolute or
+/// `file://`. Never a remote URL (`https:`, `data:`): those stay text.
+pub fn local_image(url: &str, dir: &Path) -> Option<PathBuf> {
+    let url = url.trim();
+    let scheme = |s: &str| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
+    let path = match url.strip_prefix("file://") {
+        Some(p) => p,
+        // A one-letter scheme is a Windows drive (`C:`).
+        None if url.split_once(':').is_some_and(|(s, _)| scheme(s)) => return None,
+        None => url,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    (!path.is_empty()).then(|| dir.join(path))
+}
+
+/// [`render_widened`] with highlighting, drawing local images that load into `inline`.
+pub fn render_inline(
+    md: &str,
+    width: usize,
+    t: &Theme,
+    tables: &[Vec<usize>],
+    inline: &mut Inline,
+) -> Vec<Line<'static>> {
+    let mut r = R::new(t, true, width);
+    r.inline = Some(inline);
+    parse(r, md, tables)
+}
+
+fn parse(mut r: R, md: &str, tables: &[Vec<usize>]) -> Vec<Line<'static>> {
     if !tables.is_empty() {
         r.min_table_widths = Some(tables.to_vec());
     }
@@ -140,6 +193,10 @@ struct R<'a> {
     tables_seen: usize,
     /// Inside an HTML comment, which isn't shown.
     comment: bool,
+    /// Set: local images are drawn inline (L9.14).
+    inline: Option<&'a mut Inline>,
+    /// The open image's URL and where its alt text starts in `cur`.
+    image: Option<(String, usize)>,
 }
 
 impl<'a> R<'a> {
@@ -161,6 +218,8 @@ impl<'a> R<'a> {
             min_table_widths: None,
             tables_seen: 0,
             comment: false,
+            inline: None,
+            image: None,
         }
     }
 
@@ -295,6 +354,10 @@ impl<'a> R<'a> {
                     self.links.push(dest_url.to_string());
                     self.push_style(|_| t.link);
                 }
+                // In a table cell or code an image stays text.
+                Tag::Image { dest_url, .. } if self.inline.is_some() && self.table.is_none() && self.code.is_none() => {
+                    self.image = Some((dest_url.to_string(), self.cur.len()));
+                }
                 Tag::Table(_) => {
                     self.flush();
                     self.gap();
@@ -367,6 +430,26 @@ impl<'a> R<'a> {
                         if shown != url {
                             self.cur.push(Span::styled(format!(" ({url})"), t.dim));
                         }
+                    }
+                }
+                TagEnd::Image => {
+                    let found = self.image.take().and_then(|(url, at)| {
+                        let inline = self.inline.as_deref()?;
+                        let data = crate::images::file(&local_image(&url, &inline.dir)?)?;
+                        Some((url, at, inline.rows, Img::new(&data)))
+                    });
+                    // Not found or not an image: its alt text stays, as before.
+                    if let Some((url, at, max, img)) = found {
+                        let alt: String = self.cur.split_off(at).iter().map(|s| s.content.as_ref()).collect();
+                        self.flush();
+                        let rows = img.rows(self.width, max);
+                        if let Some(i) = self.inline.as_deref_mut() {
+                            i.placed.push((self.out.len(), rows, img));
+                        }
+                        self.out.extend(std::iter::repeat_n(Line::default(), rows));
+                        // A caption below (alt text, else the path), so the rows are never trailing blanks `finish` drops.
+                        let caption = if alt.trim().is_empty() { url } else { alt };
+                        self.cur.push(Span::styled(sanitize(caption.trim()), t.dim));
                     }
                 }
                 TagEnd::TableCell => {
@@ -617,6 +700,56 @@ mod tests {
         );
         // Unfinished markdown while streaming still renders.
         assert_eq!(md("```\npartial", 40), ["▏ partial"]);
+    }
+
+    #[test]
+    fn image_links_resolve_to_local_paths_only() {
+        use std::path::{Path, PathBuf};
+        let d = Path::new("/w");
+        assert_eq!(local_image("a/b.png", d), Some(PathBuf::from("/w/a/b.png")));
+        assert_eq!(local_image(" /abs/c.jpg ", d), Some(PathBuf::from("/abs/c.jpg")));
+        assert_eq!(local_image("file:///abs/c.jpg", d), Some(PathBuf::from("/abs/c.jpg")));
+        assert_eq!(local_image("shot.png?raw=1#x", d), Some(PathBuf::from("/w/shot.png")));
+        for remote in [
+            "https://x.y/a.png",
+            "http://x/a.png",
+            "data:image/png;base64,AA",
+            "ftp://h/a.png",
+            "",
+            "#top",
+        ] {
+            assert_eq!(local_image(remote, d), None, "{remote}");
+        }
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn local_images_draw_inline_else_the_text_stays() {
+        let dir = std::env::temp_dir().join(format!("novacode-md-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(1, 1).save(dir.join("dot.png")).unwrap();
+        std::fs::write(dir.join("notes.png"), "not an image").unwrap();
+        let t = Theme::default();
+        let mut inline = Inline::new(&dir, 10);
+        let out = render_inline("Look:\n\n![a dot](dot.png)\n\nafter", 40, &t, &[], &mut inline);
+        let out: Vec<String> = out.iter().map(wrap::plain).collect();
+        // One reserved row the image is drawn over, then its alt text as a caption.
+        assert_eq!(out, ["Look:", "", "", "a dot", "", "after"]);
+        assert_eq!(inline.placed.len(), 1);
+        assert_eq!(
+            (inline.placed[0].0, inline.placed[0].1, inline.placed[0].2.w),
+            (2, 1, 1)
+        );
+        // Missing, not an image, remote, or in a table: the text stays as before.
+        let doc = "![gone](nope.png) ![txt](notes.png) ![web](https://x.y/dot.png)\n\n| ![c](dot.png) |\n|---|";
+        let mut inline = Inline::new(&dir, 10);
+        let out: Vec<String> = render_inline(doc, 40, &t, &[], &mut inline)
+            .iter()
+            .map(wrap::plain)
+            .collect();
+        assert_eq!(out, md(doc, 40));
+        assert!(inline.placed.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

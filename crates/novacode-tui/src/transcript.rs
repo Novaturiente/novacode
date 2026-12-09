@@ -99,8 +99,9 @@ type TableWidths = Vec<Vec<usize>>;
 
 /// How [`lay_assistant`] draws markdown.
 enum Md<'a> {
-    /// Committed: each text block's table widths from when it streamed (may be empty).
-    Done(&'a [TableWidths]),
+    /// Committed: each text block's table widths from when it streamed (may be empty),
+    /// and where its local images go when they are drawn (L9.14).
+    Done(&'a [TableWidths], Option<&'a mut markdown::Inline>),
     /// Streaming or draining: each text block's markdown state, kept between frames.
     Live(&'a mut Vec<markdown::Stream>),
 }
@@ -126,7 +127,7 @@ pub struct Img {
 }
 
 impl Img {
-    fn new(data: &str) -> Self {
+    pub(crate) fn new(data: &str) -> Self {
         let key = data
             .bytes()
             .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -158,6 +159,9 @@ impl Img {
         (self.h as usize * cols / self.w as usize / 2).clamp(1, max.max(1))
     }
 }
+
+/// The most rows a local Markdown image takes (L9.14): shown open, so smaller than a screenful.
+const MD_IMAGE_ROWS: usize = 20;
 
 /// The most rows a tool's own `details.ui` lines take.
 const TOOL_UI_ROWS: usize = 12;
@@ -267,6 +271,9 @@ pub struct Transcript {
     /// Tallest an open image may be, in rows (the transcript height); 0 = this
     /// terminal draws no images (L9.14).
     pub image_rows: usize,
+    /// Where local Markdown images resolve (the session cwd); `None` = no graphics
+    /// protocol, so they stay text (L9.14).
+    pub image_dir: Option<std::path::PathBuf>,
     /// The prompt just submitted, shown until the agent's own copy arrives.
     pub echo: Option<String>,
     /// When the live message began streaming.
@@ -806,7 +813,7 @@ impl Transcript {
         let since = Some(self.live_since.unwrap_or_else(clock::now));
         let mut v = View::default();
         let blank = Arc::new(vec![Line::default()]);
-        let images = self.image_rows;
+        let images = (self.image_rows, self.image_dir.as_deref());
         let last = self.turns.len().saturating_sub(1);
         for (i, turn) in self.turns.iter_mut().enumerate() {
             let tools = (self.tools_full, self.tools_hint.as_str());
@@ -923,7 +930,7 @@ fn lay_turn(
     t: &Theme,
     thinking: Thinking,
     hint: &str,
-    image_rows: usize,
+    (image_rows, image_dir): (usize, Option<&std::path::Path>),
     tools: (bool, &str),
 ) -> Layout {
     let mut lines = Vec::new();
@@ -1028,6 +1035,10 @@ fn lay_turn(
                     })
                     .filter(|(k, _)| !collapsed || *k == BlockKind::Text)
                     .collect();
+                // Local images only once the reply is finished, kept under a screenful.
+                let mut inline = image_dir
+                    .filter(|_| image_rows > 0)
+                    .map(|d| markdown::Inline::new(d, image_rows.min(MD_IMAGE_ROWS)));
                 // Still draining: streamed markdown, without highlighting.
                 let md = match &mut drain {
                     Some(d) => Md::Live(&mut d.md),
@@ -1036,9 +1047,14 @@ fn lay_turn(
                             .iter()
                             .find(|(r, _)| *r == reply_no)
                             .map_or(&[][..], |(_, w)| w),
+                        inline.as_mut(),
                     ),
                 };
+                let at = lines.len();
                 lines.extend(lay_assistant(&blocks, width, t, None, thinking, hint, md));
+                for (line, rows, img) in inline.map(|i| i.placed).unwrap_or_default() {
+                    imgs.push((at + line, rows, img));
+                }
             }
             Item::Tool(tool) => {
                 let first = lines.len();
@@ -1247,7 +1263,19 @@ fn lay_assistant(
                         }
                         markdown::render_live(text, width, t, &mut cache[k])
                     }
-                    Md::Done(w) => markdown::render_widened(text, width, t, true, w.get(k).map_or(&[], |v| v)),
+                    Md::Done(w, inline) => {
+                        let tables = w.get(k).map_or(&[][..], |v| v);
+                        match inline.as_deref_mut() {
+                            Some(i) => {
+                                // Its images' lines, from this reply's first line.
+                                let (from, at) = (i.placed.len(), lines.len());
+                                let out = markdown::render_inline(text, width, t, tables, i);
+                                i.placed[from..].iter_mut().for_each(|p| p.0 += at);
+                                out
+                            }
+                            None => markdown::render_widened(text, width, t, true, tables),
+                        }
+                    }
                 })
             }
             _ => {}
@@ -1902,5 +1930,42 @@ mod layout_tests {
         }
         assert!(!Arc::ptr_eq(&run(&next, 1999), &run(&first, 1999)));
         assert!(next.lines().any(|l| wrap::plain(l).contains("a new note")));
+    }
+
+    /// L9.14: a finished reply's local Markdown image is drawn over reserved rows;
+    /// without a graphics protocol (`image_dir` unset) its alt text stays.
+    #[cfg(feature = "images")]
+    #[test]
+    fn a_finished_reply_draws_its_local_markdown_images() {
+        let dir = std::env::temp_dir().join(format!("novacode-tr-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(160, 80).save(dir.join("plot.png")).unwrap();
+        let mut tr = Transcript::default();
+        tr.on_message(&Message::user("draw"));
+        tr.on_message(&Message::Assistant(AssistantMessage {
+            content: vec![Block::text("Here:\n\n![the plot](plot.png)")],
+            stop: StopReason::Stop,
+            usage: Default::default(),
+            provider: "p".into(),
+            model: "m".into(),
+            response_id: None,
+            error_message: None,
+            thinking_level: None,
+        }));
+        tr.settle();
+        let t = Theme::default();
+        tr.image_rows = 10;
+        let v = tr.layout(60, &t);
+        assert!(v.images.is_empty(), "no graphics protocol: text only");
+        assert!(v.lines().any(|l| wrap::plain(l) == "the plot"));
+        tr.image_dir = Some(dir.clone());
+        tr.turns[0].touch();
+        let v = tr.layout(60, &t);
+        assert_eq!(v.images.len(), 1);
+        let (line, rows, img) = &v.images[0];
+        assert_eq!((*rows, img.w), (5, 160));
+        assert!((*line..line + rows).all(|n| wrap::plain(v.line(n).unwrap()).is_empty()));
+        assert_eq!(wrap::plain(v.line(line + rows).unwrap()), "the plot");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
