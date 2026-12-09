@@ -2,6 +2,39 @@
 
 All notable changes to novacode. Versions follow [semantic versioning](https://semver.org); before 1.0, a minor version can change default behaviour. Releases before 0.3.0 have generated notes on the [releases page](https://github.com/Novaturiente/novacode/releases).
 
+## [0.13.0] - 2026-12-09
+
+### Added
+
+- A turn now waits for the network instead of failing: when a request still fails with a network error after the usual retries and the provider's host takes no connection, novacode shows `network down: waiting for <host> (Esc to stop)`, checks again every 5–30 s with no time limit, and retries once the host answers.
+- Codemode `api(...)`: one call lists the tool groups, shows a group's signatures (an index when large), finds a tool by name in any spelling, or searches with `{query, namespace?}`.
+- ACP `session/fork`: editors can fork a session (the current branch is copied under a new id).
+- JSON Schemas for `settings.json` and `mcp.json` in `schemas/`; add `"$schema"` for editor validation and completion. New config files get the line, and `novacode doctor` accepts it.
+- Local Markdown image links in finished replies are drawn inline in Kitty, iTerm2 and Sixel terminals (at most 20 rows); elsewhere the text stays.
+- The idle status line shows the last reply's age after a minute (`ready · last reply 5m ago`).
+- OSC 7577 program resume: in terminals that set `OSC7577_TOKEN`, novacode reports `novacode -r <id>` (with model and tool-limiting flags as typed) so the terminal can bring the session back after a restart.
+- A notice when OpenAI drops replayed reasoning (`OpenAI dropped N reasoning items: <reason>`), shown when the count rises.
+
+### Changed
+
+- `/resume`, `--continue` and the ACP session list no longer show subagent sessions.
+- `find` and `grep` globs: `*` no longer crosses folders (`src/*.rs` matches direct children only); `**` still does.
+- Codemode tool names match loosely (`tools.Bash`, `mcp.GH.searchIssues`) when exactly one tool fits, and `searchTools` ranks with BM25.
+- Pickers (`/resume`, `/model`) rank exact substring matches ahead of scattered ones.
+- Sending a message while `bash` waits on a long command moves the command to the background, like Ctrl+Alt+B.
+- Provider extensions can return the error kind `network` with an optional `host`.
+
+### Fixed
+
+- Closing the terminal (SIGHUP) or `kill` (SIGTERM) now ends the session cleanly in the TUI and in background mode: processes and subagents are stopped instead of left running.
+- MCP servers that echo request ids as strings no longer time out; MCP images are resized like `read` images; MCP tools whose input property names providers reject are skipped with a warning.
+- Chat Completions `finish_reason: "error"` and gateway errors such as "connection was reset" are retried instead of ending the turn.
+- Gemini: a blocked prompt fails with its reason instead of being retried; `MALFORMED_RESPONSE` is retried.
+- OpenAI Responses: replayed tool calls carry `status: "completed"`, so GPT-6.2 keeps earlier reasoning.
+- An image the provider rejects is replaced by a note and the request sent again, instead of failing every later request.
+- Hook commands are killed with their child processes on timeout or cancel.
+- `wl-copy` gets `--type text/plain`, so clipboard managers keep copied code.
+
 ## [0.12.1] - 2026-12-01
 
 ### Fixed
