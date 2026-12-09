@@ -519,7 +519,7 @@ impl Conn {
                 let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
                     continue;
                 };
-                if v["id"].as_u64() == Some(id) {
+                if reply_id(&v["id"]) == Some(id) {
                     return answer(&v);
                 }
             }
@@ -532,6 +532,41 @@ const MAX_REPLY_BYTES: usize = 16 << 20;
 
 fn provider_safe(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// A reply's id: some servers echo our numeric id back as a string ("1"), which must still match.
+fn reply_id(id: &Value) -> Option<u64> {
+    id.as_u64().or_else(|| id.as_str()?.parse().ok())
+}
+
+/// Anthropic rejects a whole request when any tool property name is outside
+/// ^[a-zA-Z0-9_.-]{1,64}$, so every property name, nested ones too, is checked.
+fn schema_declarable(s: &Value) -> bool {
+    let name_ok =
+        |n: &str| (1..=64).contains(&n.len()) && n.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    match s {
+        Value::Array(a) => a.iter().all(schema_declarable),
+        Value::Object(o) => {
+            let props = o.get("properties").and_then(Value::as_object);
+            props.is_none_or(|p| p.iter().all(|(k, v)| name_ok(k) && schema_declarable(v)))
+                && [
+                    "items",
+                    "prefixItems",
+                    "additionalProperties",
+                    "not",
+                    "anyOf",
+                    "oneOf",
+                    "allOf",
+                ]
+                .iter()
+                .all(|k| o.get(*k).is_none_or(schema_declarable))
+                && ["$defs", "definitions"]
+                    .iter()
+                    .filter_map(|k| o.get(*k).and_then(Value::as_object))
+                    .all(|d| d.values().all(schema_declarable))
+        }
+        _ => true,
+    }
 }
 
 fn answer(v: &Value) -> Result<Value, String> {
@@ -605,7 +640,7 @@ fn spawn_stdio(c: &ServerConfig, cwd: &Path, log: &Path) -> Result<Transport, St
                     let _ = tx2.send(reply.to_string());
                 }
                 (Some(id), None) => {
-                    if let Some((done, _)) = id.as_u64().and_then(|id| p2.lock().unwrap().remove(&id)) {
+                    if let Some((done, _)) = reply_id(id).and_then(|id| p2.lock().unwrap().remove(&id)) {
                         let _ = done.send(answer(&v));
                     }
                 }
@@ -776,6 +811,12 @@ impl Hub {
                     tracing::warn!("MCP tool `{name}` skipped: provider tool names must match ^[a-zA-Z0-9_-]{{1,64}}$");
                     continue;
                 }
+                if matches!(exposure, Exposure::Listed | Exposure::Deferred) && !schema_declarable(&t.input_schema) {
+                    tracing::warn!(
+                        "MCP tool `{name}` skipped: provider property names must match ^[a-zA-Z0-9_.-]{{1,64}}$"
+                    );
+                    continue;
+                }
                 out.push(Arc::new(McpTool {
                     hub: self.clone(),
                     server: s.name.clone(),
@@ -898,10 +939,23 @@ fn to_output(v: &Value, spill: &Path, session: &str) -> ToolOutput {
     for c in v["content"].as_array().into_iter().flatten() {
         match c["type"].as_str() {
             Some("text") => content.push(Block::text(c["text"].as_str().unwrap_or_default().to_string())),
-            Some("image") => content.push(Block::Image {
-                data: c["data"].as_str().unwrap_or_default().to_string(),
-                mime_type: c["mimeType"].as_str().unwrap_or("image/png").to_string(),
-            }),
+            // Sniffed, converted and shrunk like the read tool's images (L2.22); one that
+            // can't be is saved to `spill` with a note instead of failing the request.
+            Some("image") => {
+                use base64::Engine;
+                let (data, mime) = (c["data"].as_str().unwrap_or_default(), c["mimeType"].as_str());
+                let img = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| novacode_tools::image::normalize(&b));
+                content.push(match img {
+                    Ok(img) => img.block(),
+                    Err(e) => {
+                        let note = blob(data, Some(mime.unwrap_or("image/png")), None, spill, session);
+                        Block::text(format!("{note} ({e})"))
+                    }
+                });
+            }
             Some("resource") => {
                 let r = &c["resource"];
                 let text = match (r["text"].as_str(), r["blob"].as_str()) {
@@ -1122,6 +1176,111 @@ for line in sys.stdin:
         let out = cached.tools()[0].execute(json!({"a": 2, "b": 3}), &ctx).await;
         assert!(out.is_error);
         assert!(matches!(cached.status()[0].1, Status::Failed(_)));
+    }
+
+    /// A server that echoes the request id as a string ("1") still gets its answers matched.
+    #[tokio::test]
+    async fn string_reply_ids_are_matched() {
+        assert_eq!(reply_id(&json!(7)), Some(7));
+        assert_eq!(reply_id(&json!("7")), Some(7));
+        assert_eq!(reply_id(&json!("x")), None);
+        let home = tempfile::tempdir().unwrap();
+        let script = home.path().join("srv.py");
+        std::fs::write(&script, SERVER.replace(r#""id": m["id"]"#, r#""id": str(m["id"])"#)).unwrap();
+        let hub = Hub::start(
+            vec![Configured {
+                name: "calc".into(),
+                config: ServerConfig {
+                    command: Some("python3".into()),
+                    args: vec![script.display().to_string()],
+                    timeout: Some(5),
+                    ..Default::default()
+                },
+                source: home.path().join("mcp.json"),
+            }],
+            home.path(),
+            home.path(),
+        );
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            hub.call("calc", "add", json!({"a": 2, "b": 3})),
+        )
+        .await
+        .expect("answered, not timed out");
+        assert_eq!(out.unwrap()["structuredContent"]["sum"], 5);
+    }
+
+    /// Image blocks go through the read tool's normalisation; an undecodable one becomes a note.
+    #[test]
+    fn images_are_normalised() {
+        // A 1×1 PNG labelled as JPEG: the real format wins.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let dir = tempfile::tempdir().unwrap();
+        let v = json!({"content": [
+            {"type": "image", "mimeType": "image/jpeg", "data": png},
+            {"type": "image", "mimeType": "image/png", "data": "bm90IGFuIGltYWdl"},
+            {"type": "image", "mimeType": "image/png", "data": "%%%"}
+        ]});
+        let out = to_output(&v, dir.path(), "s1");
+        assert!(
+            matches!(&out.content[0], Block::Image { mime_type, .. } if mime_type == "image/png"),
+            "{:?}",
+            out.content[0]
+        );
+        let text = |b: &Block| match b {
+            Block::Text { text, .. } => text.clone(),
+            other => format!("{other:?}"),
+        };
+        assert!(
+            text(&out.content[1]).starts_with("[image/png, 12 bytes, saved to "),
+            "{}",
+            text(&out.content[1])
+        );
+        assert!(
+            text(&out.content[2]).starts_with("[image/png content that is not valid base64] ("),
+            "{}",
+            text(&out.content[2])
+        );
+    }
+
+    /// Anthropic rejects a whole request when any tool property name is outside
+    /// ^[a-zA-Z0-9_.-]{1,64}$, so such tools are skipped like bad tool names.
+    #[test]
+    fn tools_with_bad_property_names_are_skipped() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache").join("mcp");
+        std::fs::create_dir_all(&cache).unwrap();
+        let obj = |props: Value| json!({"type": "object", "properties": props});
+        std::fs::write(
+            cache.join("gh.json"),
+            json!([
+                {"name": "ok", "inputSchema": obj(json!({"a.b": {"type": "string"}, "n": obj(json!({"x-y": {}}))}))},
+                {"name": "top", "inputSchema": obj(json!({"a b": {"type": "string"}}))},
+                {"name": "nested", "inputSchema": obj(json!({"n": obj(json!({"$ref": {}}))}))},
+                {"name": "items", "inputSchema": obj(json!({"l": {"type": "array", "items": obj(json!({"é": {}}))}}))}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let hub = Hub::start(
+            vec![Configured {
+                name: "gh".into(),
+                config: ServerConfig {
+                    exposure: Some(Exposure::Listed),
+                    ..Default::default()
+                },
+                source: home.path().join("mcp.json"),
+            }],
+            home.path(),
+            home.path(),
+        );
+        let names: Vec<String> = hub.tools().iter().map(|t| t.name().to_string()).collect();
+        assert_eq!(names, ["gh__ok"]);
     }
 
     /// `readOnlyHint` (from the cache too) is what lets an MCP tool run in read-only mode.
