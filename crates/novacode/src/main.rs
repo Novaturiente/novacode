@@ -1011,7 +1011,7 @@ async fn run(mut cli: Cli, paths: Paths) -> anyhow::Result<ExitCode> {
     } else if cli.r#continue {
         let last = session::list(&paths, &here)
             .into_iter()
-            .next()
+            .find(|p| session::summary(p).is_some_and(|s| !s.subagent))
             .context("no earlier session in this folder")?;
         Some(Store::open(&last)?)
     } else {

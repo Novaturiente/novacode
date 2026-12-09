@@ -840,6 +840,8 @@ pub struct Summary {
     pub title: String,
     pub prompts: usize,
     pub modified: SystemTime,
+    /// First prompt is a parent's task: not the user's history, hidden from resume lists.
+    pub subagent: bool,
 }
 
 /// Read a session file without opening (locking) it.
@@ -847,7 +849,7 @@ pub fn summary(path: &Path) -> Option<Summary> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
     let header: Header = serde_json::from_str(lines.next()?).ok()?;
-    let (mut name, mut first, mut prompts) = (None, None, 0);
+    let (mut name, mut first, mut prompts, mut subagent) = (None, None, 0, false);
     for l in lines {
         match serde_json::from_str::<Entry>(l).map(|e| e.kind) {
             Ok(EntryKind::SessionInfo { name: n, .. }) => name = Some(n),
@@ -860,6 +862,7 @@ pub fn summary(path: &Path) -> Option<Summary> {
                         Block::Text { text, .. } => Some(typed_prompt(text).lines().next().unwrap_or("").to_string()),
                         _ => None,
                     });
+                    subagent = first.as_deref().is_some_and(|t| t.starts_with(SUBAGENT_TASK_PREFIX));
                 }
             }
             _ => {}
@@ -871,6 +874,7 @@ pub fn summary(path: &Path) -> Option<Summary> {
         title: name.or(first).unwrap_or_default(),
         prompts,
         modified: std::fs::metadata(path).ok()?.modified().ok()?,
+        subagent,
     })
 }
 
@@ -1366,6 +1370,9 @@ mod tests {
         let child = format!("{SUBAGENT_TASK_PREFIX}\"scout\" task");
         write(&[child.as_str(), "more"]);
         assert_eq!(recent_prompts(&paths, cwd, None, 10), ["a", "b", "c", "d"]);
+        // The resume picker hides it too.
+        let subs: Vec<bool> = list(&paths, cwd).iter().filter_map(|p| summary(p)).map(|s| s.subagent).collect();
+        assert_eq!(subs, [true, false, false]);
         // More than 20 newer subagent sessions don't crowd out the user's.
         for _ in 0..21 {
             write(&[child.as_str()]);

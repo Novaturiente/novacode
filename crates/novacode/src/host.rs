@@ -409,7 +409,7 @@ impl Host {
                 let items = session::list(&self.paths, &self.cwd)
                     .iter()
                     .filter_map(|p| session::summary(p))
-                    .filter(|s| s.id != self.id && s.prompts > 0)
+                    .filter(|s| s.id != self.id && s.prompts > 0 && !s.subagent)
                     .map(|s| PickItem {
                         label: if s.title.is_empty() {
                             s.id.clone()

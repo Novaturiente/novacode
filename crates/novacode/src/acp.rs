@@ -923,7 +923,7 @@ fn list(paths: &Paths, cwd: &Path) -> Vec<acp::SessionInfo> {
     novacode_core::session::list(paths, cwd)
         .iter()
         .filter_map(|p| novacode_core::session::summary(p))
-        .filter(|s| s.prompts > 0 && !s.title.starts_with(novacode_core::session::SUBAGENT_TASK_PREFIX))
+        .filter(|s| s.prompts > 0 && !s.subagent)
         // shortcut: no paging; the newest 200 are enough for a history list.
         .take(200)
         .map(|s| {
