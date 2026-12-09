@@ -118,12 +118,19 @@ const PRELUDE: &str = r#"
   const list = parse(bridge.tools());
   const names = new Set(list.map((t) => t.name));
   const unknown = (name) => { throw new Error(`unknown tool '${name}'. Use searchTools("…") to find tools.`); };
+  // `tools.Read_File` reaches `read_file`: the one key equal ignoring case and
+  // non-alphanumerics (check.rs resolves the same way); ambiguous = no match.
+  const loose = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const pick = (keys, n) => { const m = keys.filter((k) => loose(k) === loose(n)); return m.length === 1 ? m[0] : undefined; };
+  const top = list.filter((t) => !t.namespace).map((t) => t.name);
+  const resolve = (n) => (names.has(n) ? n : pick(top, n));
   globalThis.tools = new Proxy({}, {
     get(_, n) {
       if (typeof n !== "string" || n === "then") return undefined;
       // Scripts see deferred tools directly; `tools.call({name, arguments})` is the same call.
-      if (n === "call") return async (a) => (names.has(a?.name) ? call(a.name, a.arguments ?? {}) : unknown(a?.name));
-      return names.has(n) ? (a) => call(n, a) : (a) => Promise.reject(new Error(`unknown tool '${n}'. Use searchTools("…") to find tools.`)); },
+      if (n === "call") return async (a) => { const r = resolve(a?.name); return r ? call(r, a.arguments ?? {}) : unknown(a?.name); };
+      const r = resolve(n);
+      return r ? (a) => call(r, a) : (a) => Promise.reject(new Error(`unknown tool '${n}'. Use searchTools("…") to find tools.`)); },
     has(_, n) { return names.has(String(n)); },
     ownKeys() { return list.filter((t) => !t.namespace).map((t) => t.name); },
     getOwnPropertyDescriptor(_, n) { return names.has(String(n)) ? { enumerable: true, configurable: true } : undefined; },
@@ -134,7 +141,8 @@ const PRELUDE: &str = r#"
     (spaces[t.namespace] ||= {})[short] = (a) => call(t.name, a);
     labels[t.name] = `mcp.${t.namespace}.${short}`;
   }
-  globalThis.mcp = new Proxy(spaces, { get(o, s) { if (typeof s !== "string" || s === "then") return undefined; if (!(s in o)) throw new Error(`unknown MCP server '${s}'. Servers: ${Object.keys(o).join(", ") || "none"}`); return o[s]; } });
+  for (const s in spaces) spaces[s] = new Proxy(spaces[s], { get(o, k) { if (typeof k !== "string" || k in o) return o[k]; const r = pick(Object.keys(o), k); return r === undefined ? undefined : o[r]; } });
+  globalThis.mcp = new Proxy(spaces, { get(o, s) { if (typeof s !== "string" || s === "then") return undefined; if (s in o) return o[s]; const r = pick(Object.keys(o), s); if (r === undefined) throw new Error(`unknown MCP server '${s}'. Servers: ${Object.keys(o).join(", ") || "none"}`); return o[r]; } });
   globalThis.ALL_TOOLS = list.map((t) => ({ name: t.namespace ? `mcp.${t.namespace}.${t.name.slice(t.namespace.length + 2)}` : t.name, description: t.description }));
   // Async like everything else a script awaits, so `.then`/`.catch` work too.
   globalThis.searchTools = async (q, opts) => parse(bridge.search(String(q ?? ""), Number((opts && opts.limit) || 10)));
@@ -282,39 +290,38 @@ fn split_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Word-overlap search over names and descriptions (codemode's `searchTools`).
-/// A tool whose name holds every query word ranks above ones that only mention them.
+/// Codemode's `searchTools`: the same BM25 ranking as `tool_search`, except a tool
+/// whose name holds every query word comes first (BM25 can rank a tool that only
+/// mentions them often above it). An empty query lists all.
 fn search(tools: &[ToolInfo], q: &str, limit: usize) -> Value {
-    let words = split_words(q);
-    let mut hits: Vec<(usize, &ToolInfo)> = tools
+    let tools: Vec<&ToolInfo> = tools
         .iter()
         // `tool_search` lists other tools' names and `call` takes any: neither is an answer.
         .filter(|t| !matches!(t.name.as_str(), "tool_search" | "call"))
-        .map(|t| {
-            let lname = t.name.to_lowercase();
-            let name = split_words(&t.name);
-            let desc = split_words(&t.description);
-            let s = words
-                .iter()
-                .map(|w| {
-                    let in_name = if name.contains(w) {
-                        3
-                    } else {
-                        lname.contains(w.as_str()) as usize
-                    };
-                    in_name + desc.contains(w) as usize
-                })
-                .sum::<usize>()
-                + 5 * (!words.is_empty() && words.iter().all(|w| name.contains(w))) as usize;
-            (s, t)
-        })
-        .filter(|(s, _)| *s > 0 || words.is_empty())
         .collect();
-    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let docs: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.description.as_str()))
+        .collect();
+    let words = split_words(q);
+    let mut order: Vec<usize> = if words.is_empty() {
+        (0..tools.len()).collect()
+    } else {
+        novacode_tools::toolsearch::rank_by(&docs, q)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect()
+    };
+    order.sort_by_key(|&i| {
+        let name = split_words(&tools[i].name);
+        !words.iter().all(|w| name.contains(w))
+    });
     Value::Array(
-        hits.into_iter()
+        order
+            .into_iter()
             .take(limit.clamp(1, 50))
-            .map(|(_, t)| json!({ "name": js_name(t), "description": t.description.lines().next().unwrap_or("") }))
+            .map(|i| tools[i])
+            .map(|t| json!({ "name": js_name(t), "description": t.description.lines().next().unwrap_or("") }))
             .collect(),
     )
 }
@@ -692,6 +699,67 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(names[0].contains("peekaboo__app"), "{names:?}");
+        // BM25: two rare words beat one word every tool has.
+        let tools = [
+            t("list_files", "List files."),
+            t("list_dirs", "List folders."),
+            t("fetch", "Fetch a GitHub page."),
+        ];
+        let r = search(&tools, "list github page", 10);
+        assert_eq!(r[0]["name"], "tools.fetch", "{r}");
+        assert_eq!(
+            search(&tools, "", 10).as_array().unwrap().len(),
+            3,
+            "empty query lists all"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_names_match_loosely_when_only_one_fits() {
+        let t = |n: &str, ns: Option<&str>| ToolInfo {
+            name: n.into(),
+            description: String::new(),
+            schema: json!({}),
+            namespace: ns.map(String::from),
+            output_schema: None,
+        };
+        let list = || {
+            vec![
+                t("read_file", None),
+                t("web_search", None),
+                t("websearch", None),
+                t("gh__search-issues", Some("gh")),
+            ]
+        };
+        let run_ = |code: &'static str| {
+            run(
+                code,
+                Arc::new(Echo),
+                list(),
+                Map::new(),
+                Limits::default(),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let o = run_(
+            "return [(await tools.Read_File({})).tool, (await tools.call({name: 'READFILE'})).tool, \
+             (await mcp.GH.searchIssues({})).tool];",
+        )
+        .await;
+        assert_eq!(
+            o.result,
+            Some(json!(["read_file", "read_file", "gh__search-issues"])),
+            "{:?}",
+            o.error
+        );
+        // Two fit: the pre-run check and the runtime both refuse.
+        let o = run_("await tools.WebSearch({});").await;
+        assert!(o.error.unwrap().contains("`tools.WebSearch` is not a tool"));
+        let o = run_("const n = 'WebSearch';\ntry { await tools[n]({}) } catch (e) { return e.message }").await;
+        assert_eq!(
+            o.result,
+            Some(json!("unknown tool 'WebSearch'. Use searchTools(\"…\") to find tools."))
+        );
     }
 
     struct Echo;

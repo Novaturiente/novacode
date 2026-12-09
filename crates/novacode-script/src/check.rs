@@ -284,7 +284,7 @@ pub fn check(js: &str, globals: &HashSet<String>, tools: &[ToolInfo]) -> (Vec<St
                         .get_member_expr()
                         .and_then(|m| target(m.object(), m.static_property_name(), scoping))
                     {
-                        Some(Target::Tool(n)) => match tools.iter().find(|t| t.name == n) {
+                        Some(Target::Tool(n)) => match find_tool(tools, n) {
                             Some(t) => (t, call.arguments.first()),
                             None => {
                                 if !tested.contains(&("tools", n)) {
@@ -297,8 +297,7 @@ pub fn check(js: &str, globals: &HashSet<String>, tools: &[ToolInfo]) -> (Vec<St
                             Some(t) => (t, call.arguments.first()),
                             None => {
                                 // An unknown server is reported on its own.
-                                if tools.iter().any(|t| t.namespace.as_deref() == Some(s)) && !tested.contains(&(s, n))
-                                {
+                                if find_server(tools, s).is_some() && !tested.contains(&(s, n)) {
                                     c.unknown(at, &format!("mcp.{s}.{n}"), n, tools.iter());
                                 }
                                 continue;
@@ -377,12 +376,51 @@ fn target<'a>(object: &Expression<'a>, prop: Option<&'a str>, scoping: &Scoping)
     None
 }
 
-fn find_mcp<'t>(tools: &'t [ToolInfo], server: &str, short: &str) -> Option<&'t ToolInfo> {
-    tools.iter().find(|t| {
-        t.namespace.as_deref() == Some(server)
-            && t.name.len() > server.len() + 2
-            && &t.name[server.len() + 2..] == short
+/// `s` lowercased with only ASCII letters and digits: `Read_File` → `readfile`.
+fn loose(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The only item, if there is exactly one.
+fn one<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
+}
+
+/// `tools.X`: the exact name, else the one built-in equal to it loosely
+/// (`tools.Read_File` → `read_file`), as the runtime proxy resolves it.
+fn find_tool<'t>(tools: &'t [ToolInfo], n: &str) -> Option<&'t ToolInfo> {
+    tools.iter().find(|t| t.name == n).or_else(|| {
+        one(tools
+            .iter()
+            .filter(|t| t.namespace.is_none() && loose(&t.name) == loose(n)))
     })
+}
+
+/// `mcp.S`: the exact server, else the one equal to it loosely.
+fn find_server<'t>(tools: &'t [ToolInfo], s: &str) -> Option<&'t str> {
+    let mut all: Vec<&str> = tools.iter().filter_map(|t| t.namespace.as_deref()).collect();
+    all.sort_unstable();
+    all.dedup();
+    all.iter()
+        .find(|ns| **ns == s)
+        .or_else(|| one(all.iter().filter(|ns| loose(ns) == loose(s))))
+        .copied()
+}
+
+fn find_mcp<'t>(tools: &'t [ToolInfo], server: &str, short: &str) -> Option<&'t ToolInfo> {
+    let server = find_server(tools, server)?;
+    let mine = || {
+        tools
+            .iter()
+            .filter(move |t| t.namespace.as_deref() == Some(server) && t.name.len() > server.len() + 2)
+    };
+    mine()
+        .find(|t| &t.name[server.len() + 2..] == short)
+        .or_else(|| one(mine().filter(|t| loose(&t.name[server.len() + 2..]) == loose(short))))
 }
 
 impl Checker<'_> {
@@ -408,7 +446,7 @@ impl Checker<'_> {
 
     fn server(&mut self, s: &str, at: u32) {
         let tools = self.tools;
-        if tools.iter().any(|t| t.namespace.as_deref() == Some(s)) {
+        if find_server(tools, s).is_some() {
             return;
         }
         let mut servers: Vec<(String, String)> = tools

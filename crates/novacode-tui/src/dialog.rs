@@ -85,19 +85,38 @@ pub struct Picker {
     clicks: Clicks,
 }
 
-/// Lower is better; `None` = not a subsequence.
+/// Lower is better; `None` = not a subsequence. A literal (case-insensitive) hit
+/// scores under [`SCATTERED`], word starts first, then earlier ones; a scattered
+/// subsequence scores `SCATTERED` plus its gaps.
 pub fn fuzzy(hay: &str, needle: &str) -> Option<usize> {
     let hay = hay.to_lowercase();
-    let mut score = 0;
+    let needle = needle.to_lowercase();
+    if !needle.is_empty()
+        && let Some(best) = hay
+            .match_indices(needle.as_str())
+            .map(|(i, _)| {
+                let word_start = !hay[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+                let at = hay[..i].chars().count().min(SCATTERED / 2 - 1);
+                if word_start { at } else { SCATTERED / 2 + at }
+            })
+            .min()
+    {
+        return Some(best);
+    }
+    let mut score = SCATTERED;
     let mut last = None;
     let mut it = hay.char_indices();
-    for n in needle.to_lowercase().chars() {
+    for n in needle.chars() {
         let (i, _) = it.by_ref().find(|(_, c)| *c == n)?;
         score += last.map_or(i, |l: usize| i - l - 1);
         last = Some(i);
     }
     Some(score)
 }
+
+/// The lowest score of a scattered match; literal hits score below it.
+/// Kept under app.rs's +1000 for path hits, so a file name hit still wins.
+const SCATTERED: usize = 500;
 
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<PickItem>) -> Self {
@@ -668,8 +687,13 @@ mod tests {
         }
         assert!(matches!(p.handle(k(KeyCode::Enter), &km), Picked::Value(v) if v == "claude/claude-haiku-4-5"));
         assert!(matches!(p.handle(k(KeyCode::Esc), &km), Picked::Cancel));
-        assert_eq!(fuzzy("claude-opus", "cop"), Some(6));
         assert_eq!(fuzzy("abc", "x"), None);
+        // A literal hit beats a scattered one; a word start beats an earlier mid-word hit.
+        let s = |h: &str, n: &str| fuzzy(h, n).unwrap();
+        assert!(s("claude-opus", "opus") < s("o-p-u-s", "opus"));
+        assert!(s("claude-opus", "OPUS") < s("claude-opus", "cop"));
+        assert!(s("gpt-mini", "mini") < s("gemini-pro", "mini"));
+        assert!(s("mini-a", "mini") < s("gpt-mini", "mini"));
     }
 
     fn card(risky: bool, aged: bool) -> ApprovalCard {
