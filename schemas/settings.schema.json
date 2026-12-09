@@ -1,0 +1,528 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Novaturiente/novacode/main/schemas/settings.schema.json",
+  "$comment": "Generated from crates/novacode-base/src/settings_doc.rs; edit there and run its tests with UPDATE_SNAPSHOTS=1.",
+  "title": "novacode settings.json",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "compat": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "claude": {
+          "type": "boolean",
+          "description": "Also load skills, agents and commands from `~/.claude` and a trusted project's `.claude`. novacode's own folders win a name. `~/.agents/skills` loads either way. Default: true.",
+          "default": true
+        }
+      }
+    },
+    "model": {
+      "type": "string",
+      "description": "Default `provider/model[:level]`, e.g. `claude/claude-opus-5-5:medium`. Default: picked at first run."
+    },
+    "thinking": {
+      "type": "string",
+      "description": "Default thinking level: off, minimal, low, medium, high, xhigh, max. Default: `medium`.",
+      "default": "medium",
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "maxTokens": {
+      "type": "number",
+      "description": "Room for the answer per reply. Reasoning models get 16384 more for thinking. The total is clamped to the model's limit. Default: 16384.",
+      "default": 16384
+    },
+    "contextWindow": {
+      "type": "number",
+      "description": "Override the model's context window (normally a smaller one). Default: from the catalog."
+    },
+    "cacheRetention": {
+      "type": "string",
+      "description": "`long` asks Anthropic (Claude) for 1h prompt caching instead of 5 min. Other providers ignore it. Default: `short`.",
+      "default": "short",
+      "enum": [
+        "short",
+        "long"
+      ]
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "warm": {
+          "type": "boolean",
+          "description": "Keep the prompt cache alive with 1-token replays while it pays off. Default: false.",
+          "default": false
+        }
+      }
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Add a provider or change a bundled one: `providers.<id>.{api, name, baseUrl, auth, env, apiKey, keyOptional, catalog, headers, compat}`, merged field by field over the bundled profile. See docs/providers.md. Default: {}."
+    },
+    "models": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Per-model catalog overrides, keyed `\"<provider>/<id>\"`: `contextWindow`, `maxTokens`, `images`, `reasoning` (bools), `name`, `cost`. See docs/providers.md. Default: {}.",
+      "properties": {
+        "small": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Your own small model per provider, e.g. `{\"claude\": \"claude-sonnet\", \"codex\": \"gpt-luna\"}` (a model on that provider). `\"*\": \"provider/model\"` uses one fixed model for every provider without its own entry. Used by the helper (observer, namer, judges; `memory.model` still wins), `small` subagents such as `scout`, and read delegation. Built-in: Claude Haiku, Codex Luna, Gemini Flash. Default: unset (each provider's built-in small model)."
+        },
+        "deny": {
+          "type": "array",
+          "description": "Models never used, as globs (`*` any run, `?` one character), e.g. `[\"claude-fable*\"]`. Each glob is matched against `provider/model`, the bare model id and its last `/` segment, after aliases resolve. A denied session model, `/model` or subagent model is an error; a denied helper, judge or resumed model falls back with a notice. Denied models leave the model list. Prices of past replies still count. Default: [].",
+          "default": []
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Global only. `security` lenient|hardened: hardened adds the command judge, the sandbox and asks for shared commands and config changes (docs/security.md#security-levels); `mode` auto|ask|read-only; `allow`/`ask`/`deny` lists of rules like `Bash(git push:*)`; `protected: {commands, paths}`; `profiles.<name>.{tools, deny}`, named tool sets; `judge`: the command judge's model in auto mode at the hardened level, `off` or a `provider/model[:level]` (default the observer's model). See docs/security.md. Default: auto mode, lenient."
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "exposure": {
+            "type": "string",
+            "description": "How a tool reaches the model: `listed` (declared to it), `codemode` (alias `codemode-only`: only codemode scripts call it), `deferred` (found through `tool_search`) or `hidden` (user and UI only). Default: per tool.",
+            "enum": [
+              "listed",
+              "codemode",
+              "codemode-only",
+              "deferred",
+              "hidden"
+            ]
+          }
+        }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Command hooks: `beforeTool`, `afterTool` and `events.<type>`, each a command or a list; `timeoutMs` (default 5000) limits `beforeTool`, `afterTool` gets twice that. See docs/automation.md. Default: {}.",
+      "properties": {
+        "onActivity": {
+          "type": "string",
+          "description": "Shell command run on working/blocked/idle changes, State JSON on stdin. Killed after 10 s. Default: unset."
+        }
+      }
+    },
+    "processExtensions": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Long-running JSON-RPC extensions in any language: `<name>: {command, args, env}`. See docs/extensions.md. Default: {}."
+    },
+    "modes": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Mode presets: `<name>: {prompt, readOnly, tools}`; `plan` is built in. Default: {}."
+    },
+    "updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "type": "boolean",
+          "description": "At interactive start, show when novacode or an installed package has a newer release (checked at most once a day; nothing is installed). See docs/packages.md. Default: true.",
+          "default": true
+        }
+      }
+    },
+    "checkpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "File checkpoints per prompt, for `/rewind`. Default: true.",
+          "default": true
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Settings of extension `<name>`: a process extension gets them in `initialize`, any extension through `novacode.settings.get(\"extensions.<name>\")`. Default: unset."
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "description": "Global only. Run the model's `bash` commands and `process` starts in a bubblewrap sandbox: `auto` (when bwrap works; otherwise one warning, then unsandboxed), `on` (refuse commands when it can't sandbox) or `off`. Unset at the lenient level: a credentials-only layer (only credential folders, token files and `~/.novacode` read-only). See docs/security.md. Default: `auto` if hardened, else credentials only.",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ]
+        },
+        "allowWrite": {
+          "type": "array",
+          "description": "Global only. More folders the sandbox lets commands write to (`~/` allowed), besides the project, `/tmp`, `$TMPDIR` and the tool caches. Default: [].",
+          "default": []
+        },
+        "denyRead": {
+          "type": "array",
+          "description": "Global only. More files and folders hidden inside the sandbox (`~/` allowed), besides credentials, logins, token files and private data (shell history, browser and mail profiles, the keyring). Default: [].",
+          "default": []
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maskSecrets": {
+          "type": "boolean",
+          "description": "Also mask well-known secret shapes in tool output (GitHub/AWS/OpenAI/Anthropic/Slack/Google tokens, private keys, `*_TOKEN=`/`*_SECRET=` values) before the model sees them. Your own logins are always masked. Default: false.",
+          "default": false
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Observer notes, compaction from notes and the `recall` tool. Off: compaction still runs, summarised by the session model. Default: true.",
+          "default": true
+        },
+        "model": {
+          "type": "string",
+          "description": "Model for the observer, reflector and dropper. Without a small model (or one that can't connect), the session's model. Default: the profile's small model."
+        },
+        "observeAfterTokens": {
+          "type": "number",
+          "description": "New tokens before the observer runs. Default: 10000.",
+          "default": 10000
+        },
+        "keepRecentTokens": {
+          "type": "number",
+          "description": "Tokens kept verbatim after a compaction. Default: 20000.",
+          "default": 20000
+        },
+        "compactAtTokens": {
+          "type": "number",
+          "description": "Context size that triggers auto-compaction. During a run it fires at 95% of the window at most; a value at or above the window turns auto-compaction off. Default: min(80% of window, 400k)."
+        },
+        "reflectAfterTokens": {
+          "type": "number",
+          "description": "New conversation tokens before the reflector runs. Default: 20000.",
+          "default": 20000
+        },
+        "poolTargetTokens": {
+          "type": "number",
+          "description": "Size the dropper trims active notes down to. Default: 10000.",
+          "default": 10000
+        },
+        "idleCompactTokens": {
+          "type": "number",
+          "description": "Compact before a run when the prompt cache expired since the last model call (5 min with `cacheRetention: short`, 60 min with `long`) and the context is at least this big: the cold rewrite is then the summary, not the whole history. 0 turns it off. Default: 100000.",
+          "default": 100000
+        },
+        "store": {
+          "type": "boolean",
+          "description": "Cross-session memory (SQLite) and its start-of-session index. Default: true.",
+          "default": true
+        },
+        "indexItems": {
+          "type": "number",
+          "description": "Memory items in the session-start index. Default: 15.",
+          "default": 15
+        },
+        "indexChars": {
+          "type": "number",
+          "description": "Character cap of that index. Default: 2000.",
+          "default": 2000
+        }
+      }
+    },
+    "read": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delegate": {
+          "type": "boolean",
+          "description": "Read delegation: `read` gets a `question` field answered by the provider's small model (`models.small`), and a full read of a large text file returns a map of its sections instead of the text. Off, or no small model: plain reads. Default: true.",
+          "default": true
+        },
+        "delegateAboveLines": {
+          "type": "number",
+          "description": "Lines above which a full `read` (no offset, limit or question) returns the small model's map. 0: never map, `question` still works. Default: 400.",
+          "default": 400
+        }
+      }
+    },
+    "repoNotes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Learn repo notes from earlier sessions into `.novacode/notes.md` and add them to the prompt (trusted folders). Default: true.",
+          "default": true
+        }
+      }
+    },
+    "sessions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cleanupDays": {
+          "type": "number",
+          "description": "At start (at most once a day), delete subagent sessions, sessions run in the temp folder and spill files untouched this many days. Other user sessions are kept. 0 keeps all. Default: 14.",
+          "default": 14
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tools": {
+            "type": "array",
+            "description": "Default tools of subagent type `<name>` (built-ins too); a subagent sees only its tools. Default: the agent file's."
+          },
+          "mcp": {
+            "type": "array",
+            "description": "MCP servers subagent type `<name>` gets by default (subagents start none otherwise). Default: the agent file's."
+          }
+        }
+      },
+      "properties": {
+        "stallMinutes": {
+          "type": "number",
+          "description": "A subagent silent this long is stopped. Default: 10.",
+          "default": 10
+        },
+        "timeoutMinutes": {
+          "type": "number",
+          "description": "A subagent running this long is stopped. Default: 45.",
+          "default": 45
+        },
+        "maxConcurrent": {
+          "type": "number",
+          "description": "Subagents running at once; more wait as `queued`, in spawn order. A subagent's own subagents run one at a time. Default: 4.",
+          "default": 4
+        },
+        "model": {
+          "type": "string",
+          "description": "Model of agent types that name none (`worker`, `reviewer`, `auditor`): `inherit` (the parent's), `small`, a family (`sonnet`) or model id on the parent's provider, or a fixed `provider/model`. Default: inherit."
+        },
+        "parentPicksTools": {
+          "type": "boolean",
+          "description": "The model may pick a subagent's tools (`tools`) and MCP servers (`mcp`) when it spawns one, from its own. Off: only the type's tools. Default: true.",
+          "default": true
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Environment variables every subagent starts with, e.g. `{\"CAVEMAN_DEFAULT_MODE\": \"off\", \"PONYTAIL_SUBAGENT_MATCHER\": \"^$\"}` keeps those plugins' `SubagentStart` text out of subagents. Default: {}."
+        }
+      }
+    },
+    "worktree": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "copy": {
+          "type": "array",
+          "description": "Untracked files and folders (relative to the repo root) copied into a new worktree (`-w`, `/worktree`, `enter_worktree`, subagent worktrees), besides root `.env*` files. Folders are copied whole except files git tracks; `daemon.*` files, sockets and folders holding their own git repo are never copied. `.codegraph/` is tool state: nothing untracked in it counts as a change, and it is deleted when the worktree is removed. In other copied folders, a file added or edited there counts as a change. A copied file counts as a change once it is edited or committed, and is then kept; unchanged copies are deleted only when git will then remove the worktree. Default: `[\"AGENTS.md\", \"CLAUDE.md\", \".mcp.json\", \".codegraph/\", \".claude/\", \".novacode/\"]`."
+        }
+      }
+    },
+    "goal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "audit": {
+          "type": "boolean",
+          "description": "`/goal` completion is checked by the `auditor` subagent before it counts. Default: true.",
+          "default": true
+        },
+        "auditModel": {
+          "type": "string",
+          "description": "Model of the goal auditor (`provider/model[:level]`). Default: the session's model."
+        },
+        "maxRuns": {
+          "type": "number",
+          "description": "Automatic continuations of a goal before it pauses (per start or `/goal resume`). Default: 30.",
+          "default": 30
+        },
+        "maxTokens": {
+          "type": "number",
+          "description": "Tokens (prompt + output) a goal may spend; then the agent summarises its progress and the goal pauses. Default: none."
+        },
+        "judge": {
+          "type": "string",
+          "description": "Checks after each turn whether the goal is met: a `provider/model`, a classifier model (e.g. `typesafe/jev-latest`: calibrated probabilities, met needs 0.8), or `off` (only the agent's `complete` ends it). Default: the observer's model."
+        }
+      }
+    },
+    "web": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "native": {
+          "type": "boolean",
+          "description": "Use the model's own web search when it has one. Default: false.",
+          "default": false
+        },
+        "search": {
+          "type": "string",
+          "description": "`web_search` engine tried first: `auto`, `antigravity`, `gemini`, `brave` or `searxng`; the others stay as fallbacks. Set with `/websearch`. Default: auto."
+        },
+        "searxngUrl": {
+          "type": "string",
+          "description": "SearXNG instance for `web_search`, the last fallback. Default: unset."
+        }
+      }
+    },
+    "debug": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "metrics": {
+          "type": "boolean",
+          "description": "Per-session timing JSONL in `~/.novacode/metrics/` for `novacode stats`. Default: false.",
+          "default": false
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "OSC 777 notification when a turn ends unwatched or needs you. Default: true.",
+          "default": true
+        }
+      }
+    },
+    "tmux": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agentState": {
+          "type": "boolean",
+          "description": "Set the `@agent_*` pane options inside tmux. Default: true.",
+          "default": true
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "theme": {
+          "type": "string",
+          "description": "auto (follows the terminal background), dark (catppuccin-mocha), light (catppuccin-latte) or a file in `~/.novacode/themes` or an installed package's `themes` folder. Default: `auto`.",
+          "default": "auto"
+        },
+        "turnCollapse": {
+          "type": "boolean",
+          "description": "Fold finished turns to one line (Alt+O toggles). Default: true.",
+          "default": true
+        },
+        "thinking": {
+          "type": "string",
+          "description": "How thinking shows: collapsed, full or hidden. Default: `collapsed`.",
+          "default": "collapsed",
+          "enum": [
+            "collapsed",
+            "full",
+            "hidden"
+          ]
+        },
+        "userMessage": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Your messages' box: `border` (rounded, single, heavy, double, ascii, none), `borderColor` and `text` (`#rrggbb` or `{fg, bg, bold, italic, …}`), `paddingX` (1), `paddingY` (0). Default: rounded box."
+        },
+        "statusline": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "`placement` (`above` the input, else below) and `rows` of segments (activity, ctx, cache, model, …). Segment names are in docs/tui.md. Default: built-in rows."
+        },
+        "icons": {
+          "type": "string",
+          "description": "`nerd` for Nerd Font glyphs when your font has them; any other value means `unicode` (`novacode doctor` flags it). Default: `unicode`.",
+          "default": "unicode",
+          "enum": [
+            "nerd",
+            "unicode"
+          ]
+        },
+        "images": {
+          "type": "string",
+          "description": "Image protocol: auto, kitty, iterm2, sixel, halfblocks or off. Default: `auto`.",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "kitty",
+            "iterm2",
+            "sixel",
+            "halfblocks",
+            "off"
+          ]
+        },
+        "panel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "auto": {
+              "type": "boolean",
+              "description": "Open the side panel by itself while todos or subagents run. Default: true.",
+              "default": true
+            },
+            "host": {
+              "type": "string",
+              "description": "inline, tmux or auto: draw the panel in novacode or in a tmux pane. `tmux` and `auto` only take effect inside tmux. Default: `inline`.",
+              "default": "inline",
+              "enum": [
+                "inline",
+                "tmux",
+                "auto"
+              ]
+            },
+            "tmuxWidth": {
+              "type": "string",
+              "description": "Width of the tmux panel pane. Default: `30%`.",
+              "default": "30%"
+            }
+          }
+        },
+        "slow": {
+          "type": "boolean",
+          "description": "Lower frame rate and animations. Default: on over SSH or when the load average is above the core count."
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

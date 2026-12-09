@@ -200,10 +200,15 @@ pub fn parse_jsonc(text: &str) -> Option<Value> {
 /// Refuses to touch a file that doesn't parse, so a hand-edit isn't lost.
 pub fn set(path: &Path, key: &str, value: &Value) -> io::Result<()> {
     let _lock = storage::lock(path)?;
+    // A new file links the published schema, so editors validate and complete it.
+    let new = || {
+        let url = format!("{}settings.schema.json", crate::settings_doc::SCHEMA_BASE);
+        format!("{{\n  \"$schema\": {}\n}}\n", Value::from(url))
+    };
     let text = match std::fs::read_to_string(path) {
         Ok(t) if !t.trim().is_empty() => t,
-        Ok(_) => "{}\n".to_string(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "{}\n".to_string(),
+        Ok(_) => new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => new(),
         Err(e) => return Err(e),
     };
     let root = CstRootNode::parse(&text, &ParseOptions::default())
@@ -333,6 +338,21 @@ mod tests {
         assert_eq!(s.get::<String>("ui.theme").as_deref(), Some("light"));
         assert_eq!(s.get::<String>("ui.panel.host").as_deref(), Some("tmux"));
         set(&_d.path().join("new/settings.json"), "a", &json!(1)).unwrap();
+    }
+
+    #[test]
+    fn schema_key_is_accepted_and_written_to_new_files() {
+        let (d, g, _p) = files();
+        let new = d.path().join("settings.json");
+        set(&new, "model", &json!("a")).unwrap();
+        let text = fs::read_to_string(&new).unwrap();
+        assert!(text.contains("\"$schema\": \"https://"), "{text}");
+        fs::write(&g, r#"{ "$schema": "https://x/settings.schema.json", "model": "a" }"#).unwrap();
+        for f in [&g, &new] {
+            let s = Settings::load(f, None, false);
+            assert_eq!(s.get::<String>("model").as_deref(), Some("a"));
+            assert!(s.diagnostics().is_empty() && s.check().is_empty(), "{:?}", s.check());
+        }
     }
 
     #[test]

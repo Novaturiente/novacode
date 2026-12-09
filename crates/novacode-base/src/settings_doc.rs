@@ -476,6 +476,10 @@ fn walk(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
     match v {
         Value::Object(m) if path.is_empty() || KEYS.iter().any(|(k, ..)| prefix(k)) => {
             for (k, child) in m {
+                // The editor's schema link (`schemas/settings.schema.json`), not a setting.
+                if path.is_empty() && k == "$schema" {
+                    continue;
+                }
                 let p = if path.is_empty() {
                     k.clone()
                 } else {
@@ -493,6 +497,66 @@ pub fn documented(key: &str) -> bool {
     KEYS.iter().any(|(k, ..)| matches(k, key))
 }
 
+/// Where the published JSON Schemas live (`schemas/` in the repo), for `"$schema"`.
+pub const SCHEMA_BASE: &str = "https://raw.githubusercontent.com/Novaturiente/novacode/main/schemas/";
+
+/// The JSON Schema in `schemas/settings.schema.json`, built from [`KEYS`] and [`CHOICES`]
+/// by the rules of [`check`]: unknown keys are flagged, objects documented whole are open.
+pub fn schema() -> serde_json::Value {
+    use serde_json::{Value, json};
+    let closed = || json!({"type": "object", "additionalProperties": false});
+    let mut root = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": format!("{SCHEMA_BASE}settings.schema.json"),
+        "$comment": "Generated from crates/novacode-base/src/settings_doc.rs; edit there and run its tests with UPDATE_SNAPSHOTS=1.",
+        "title": "novacode settings.json",
+        "type": "object",
+        "properties": {"$schema": {"type": "string"}},
+        "additionalProperties": false,
+    });
+    for (key, ty, default, what) in KEYS {
+        let mut node = &mut root;
+        for seg in key.split('.') {
+            node = if seg.starts_with('<') {
+                &mut node["additionalProperties"]
+            } else {
+                &mut node["properties"][seg]
+            };
+            if !node.is_object() {
+                *node = closed();
+            }
+        }
+        let ty = match *ty {
+            "bool" => "boolean",
+            "list" => "array",
+            t => t,
+        };
+        node["description"] = json!(format!("{what} Default: {default}."));
+        if ty == "object" {
+            node["additionalProperties"] = json!(true);
+            continue;
+        }
+        node["type"] = json!(ty);
+        if let Some(o) = node.as_object_mut() {
+            o.remove("additionalProperties");
+        }
+        // Only a default that is a plain value (`medium`, 16384, []), not prose.
+        let plain = default.strip_prefix('`').and_then(|d| d.strip_suffix('`'));
+        let value = match (ty, plain) {
+            ("string", Some(d)) if !d.contains('`') => Some(json!(d)),
+            ("string", _) => None,
+            _ => serde_json::from_str::<Value>(default).ok(),
+        };
+        if let Some(v) = value {
+            node["default"] = v;
+        }
+        if let Some((_, allowed)) = CHOICES.iter().find(|(c, _)| c == key) {
+            node["enum"] = json!(allowed);
+        }
+    }
+    root
+}
+
 /// The Markdown reference in `docs/config.md`.
 pub fn render() -> String {
     let mut s = String::from(
@@ -502,9 +566,14 @@ pub fn render() -> String {
          `.novacode/settings.json` (read only when the folder is trusted). Both are JSON with \
          comments; the project wins key by key, except `permissions` and `sandbox`, which are global only. \
          Dotted keys are nested objects: `ui.theme` is `{\"ui\": {\"theme\": …}}`. A wrong value \
-         is reported by `novacode doctor` and treated as unset.\n\n\
-         | Key | Type | Default | What it does |\n|---|---|---|---|\n",
+         is reported by `novacode doctor` and treated as unset.\n\n",
     );
+    s.push_str(&format!(
+        "For validation and completion in your editor, add \
+         `\"$schema\": \"{SCHEMA_BASE}settings.schema.json\"` at the top of the file. novacode \
+         ignores the key, and adds it to a settings file it creates.\n\n\
+         | Key | Type | Default | What it does |\n|---|---|---|---|\n"
+    ));
     for (k, t, d, w) in KEYS {
         // A bare `|` in a cell would split the table row.
         let (d, w) = (d.replace('|', "\\|"), w.replace('|', "\\|"));
@@ -545,6 +614,40 @@ mod tests {
     }
 
     #[test]
+    fn schema_file_matches_the_table() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/settings.schema.json");
+        let text = format!("{:#}\n", schema());
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+            std::fs::write(file, &text).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(file).unwrap_or_default();
+        assert!(
+            on_disk == text,
+            "schemas/settings.schema.json is stale: run with UPDATE_SNAPSHOTS=1"
+        );
+        let s = schema();
+        let p = &s["properties"];
+        assert_eq!(p["thinking"]["enum"][0], "off");
+        assert_eq!(p["maxTokens"]["default"], 16384);
+        assert_eq!(
+            p["ui"]["properties"]["panel"]["properties"]["host"]["default"],
+            "inline"
+        );
+        assert_eq!(
+            p["tools"]["additionalProperties"]["properties"]["exposure"]["type"],
+            "string"
+        );
+        assert_eq!(
+            p["agents"]["additionalProperties"]["properties"]["mcp"]["type"],
+            "array"
+        );
+        // Closed where `check` flags unknown keys, open where it doesn't look inside.
+        assert_eq!(p["memory"]["additionalProperties"], false);
+        assert_eq!(p["models"]["additionalProperties"], true);
+        assert_eq!(p["models"]["properties"]["deny"]["type"], "array");
+    }
+
+    #[test]
     fn check_finds_unknown_keys_types_and_choices() {
         let v = serde_json::json!({
             "ui": {"icons": "bogus", "theme": "light", "panel": {"auto": "yes"}},
@@ -568,7 +671,9 @@ mod tests {
             "{p:?}"
         );
         assert_eq!(p.len(), 7, "{p:?}");
-        assert!(check(&serde_json::json!({"model": "claude/x", "ui": {"turnCollapse": false}})).is_empty());
+        assert!(
+            check(&serde_json::json!({"$schema": "x", "model": "claude/x", "ui": {"turnCollapse": false}})).is_empty()
+        );
         let agents = serde_json::json!({"agents": {"stallMinutes": 5, "parentPicksTools": false,
             "scout": {"tools": ["read"], "mcp": "codegraph"}}});
         assert_eq!(

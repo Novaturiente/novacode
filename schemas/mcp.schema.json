@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Novaturiente/novacode/main/schemas/mcp.schema.json",
+  "$comment": "Generated from crates/novacode-core/src/mcp.rs; edit there and run its tests with UPDATE_SNAPSHOTS=1.",
+  "title": "novacode MCP servers (mcp.json, .mcp.json)",
+  "description": "`mcp.json` / `.mcp.json` (Claude Code's format).",
+  "type": "object",
+  "properties": {
+    "mcpServers": {
+      "description": "Servers by name: letters, digits, `_` and `-`, without `__`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ServerConfig"
+      },
+      "propertyNames": {
+        "pattern": "^(?!.*__)[A-Za-z0-9_-]+$"
+      }
+    },
+    "$schema": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "ServerConfig": {
+      "description": "One server in `mcpServers`: stdio with `command`, HTTP with `url`.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "stdio: the program to run. `${VAR}` and `${VAR:-default}` are expanded.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "args": {
+          "description": "stdio: its arguments.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "env": {
+          "description": "stdio: extra environment variables.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "cwd": {
+          "description": "stdio: working folder, relative to the session's folder (default: that folder).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "url": {
+          "description": "HTTP: the streamable-HTTP endpoint. Wins over `command` when both are set.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "headers": {
+          "description": "HTTP: extra headers on every request.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "description": {
+          "description": "One line shown to the model next to the server's name.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "exposure": {
+          "description": "listed | codemode-only (default) | deferred | hidden.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exposure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "description": "Per-tool overrides: `{ \"tool\": { \"exposure\": \"listed\" } }`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ToolOverride"
+          }
+        },
+        "disabled": {
+          "description": "`true` skips the server.",
+          "type": "boolean",
+          "default": false
+        },
+        "timeout": {
+          "description": "Seconds without progress before a call fails (default 120).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "oauth": {
+          "description": "OAuth client settings for servers without dynamic registration.",
+          "$ref": "#/$defs/OAuthConfig"
+        },
+        "type": {
+          "description": "Claude Code's transport hint; ignored (novacode goes by `command` or `url`).",
+          "enum": [
+            "stdio",
+            "http",
+            "sse"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Exposure": {
+      "description": "How a tool reaches the model.",
+      "oneOf": [
+        {
+          "description": "Declared to the model.",
+          "type": "string",
+          "const": "listed"
+        },
+        {
+          "description": "Callable only from codemode scripts.",
+          "type": "string",
+          "const": "codemode-only"
+        },
+        {
+          "description": "Found through `tool_search`.",
+          "type": "string",
+          "const": "deferred"
+        },
+        {
+          "description": "Only the user and the UI use it.",
+          "type": "string",
+          "const": "hidden"
+        },
+        {
+          "description": "pi's spelling of `codemode-only`.",
+          "const": "codemode"
+        }
+      ]
+    },
+    "ToolOverride": {
+      "type": "object",
+      "properties": {
+        "exposure": {
+          "description": "How this tool reaches the model, over the server's `exposure`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exposure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "OAuthConfig": {
+      "description": "`oauth` in a server's config, for servers that don't allow dynamic registration.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "description": "A client id registered with the server.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "clientSecret": {
+          "description": "Its secret, for confidential clients.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "scope": {
+          "description": "Scopes to ask for, space-separated.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "callbackPort": {
+          "description": "Fixed loopback port, for clients registered with an exact redirect URI.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
