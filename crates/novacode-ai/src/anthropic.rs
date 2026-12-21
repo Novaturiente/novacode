@@ -744,6 +744,7 @@ pub fn thinking_style(model: &str) -> ThinkingStyle {
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
         "claude-fable-5-1",
+        "claude-fable-5-2",
         "claude-mythos-5-1",
     ];
     let adaptive = [
@@ -1266,6 +1267,7 @@ mod tests {
     fn thinking_levels_per_model() {
         use ThinkingLevel::*;
         assert_eq!(thinking_style("claude-opus-5-5"), ThinkingStyle::Managed);
+        assert_eq!(thinking_style("claude-fable-5.2"), ThinkingStyle::Managed);
         assert_eq!(thinking_style("claude-opus-4-8-20260101"), ThinkingStyle::Adaptive);
         assert_eq!(thinking_style("claude-sonnet-4-5"), ThinkingStyle::Budget);
         assert_eq!(thinking_style("claude-3-5-haiku"), ThinkingStyle::None);

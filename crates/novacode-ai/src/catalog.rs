@@ -337,7 +337,8 @@ impl Catalog {
     }
 
     /// Resolve a version-less alias (L2.27): `claude-opus` → the newest model of
-    /// that family (or whose id starts with `alias-`), preferring undated ids.
+    /// that family (or whose id starts with `alias-`), preferring plain ids (only the
+    /// alias's words and version numbers, so not `gpt-6-luna-healthcare`), then undated ones.
     /// `available`, when given, limits the choice to the account's live list.
     /// Returns `None` when `alias` is already a model id or nothing matches.
     pub fn resolve_alias(&self, provider: &str, alias: &str, available: Option<&[String]>) -> Option<String> {
@@ -346,11 +347,18 @@ impl Catalog {
         }
         let ok = |id: &str| available.is_none_or(|a| a.iter().any(|m| m == id));
         let prefix = format!("{alias}-");
+        let words: Vec<&str> = alias.split('-').collect();
+        let plain = |id: &str| {
+            strip_date(id).split(['-', '.']).all(|w| {
+                words.contains(&w) || ["preview", "latest"].contains(&w) || w.bytes().all(|b| b.is_ascii_digit())
+            })
+        };
         self.models(provider)
             .filter(|m| m.family.as_deref() == Some(alias) || m.id.starts_with(&prefix))
             .filter(|m| ok(&m.id))
             .max_by(|a, b| {
-                (a.release.as_deref(), strip_date(&a.id) == a.id, &a.id).cmp(&(
+                (plain(&a.id), a.release.as_deref(), strip_date(&a.id) == a.id, &a.id).cmp(&(
+                    plain(&b.id),
                     b.release.as_deref(),
                     strip_date(&b.id) == b.id,
                     &b.id,
@@ -570,6 +578,19 @@ mod tests {
         );
         assert_eq!(c.resolve_alias("p", "claude-opus-5", None), None, "already an id");
         assert_eq!(c.resolve_alias("p", "gpt", None), None);
+        // A newer specialised variant doesn't win over the plain model.
+        let c = Catalog::parse(
+            &json!({ "openai": { "models": {
+                "gpt-5.6-luna": { "family": "gpt-luna", "release_date": "2026-07-09" },
+                "gpt-6-luna": { "family": "gpt-luna", "release_date": "2026-09-22" },
+                "gpt-6-luna-healthcare": { "family": "gpt-luna", "release_date": "2026-12-11" }
+            }}})
+            .to_string(),
+        );
+        assert_eq!(
+            c.resolve_alias("openai", "gpt-luna", None).as_deref(),
+            Some("gpt-6-luna")
+        );
     }
 
     #[test]
