@@ -2,6 +2,13 @@
 
 All notable changes to novacode. Versions follow [semantic versioning](https://semver.org); before 1.0, a minor version can change default behaviour. Releases before 0.3.0 have generated notes on the [releases page](https://github.com/Novaturiente/novacode/releases).
 
+## [0.13.1] - 2026-12-21
+
+### Fixed
+
+- Model aliases (`gpt-luna`, `gpt-sol`, `gpt-astra`, `gpt-terra`) no longer resolve to newer specialised variants such as `gpt-6-luna-healthcare`, which Codex with a ChatGPT account rejects (the memory observer failed with "model is not supported"). An alias now picks the newest plain id; variants win only when no plain id exists.
+- `claude-fable-5-2` sessions no longer fail after compaction with "Invalid `signature` in `thinking` block": the model now gets the thinking block-binding setting, so stale thinking blocks are dropped.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added
